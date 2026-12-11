@@ -36,6 +36,8 @@ public:
     bool IsTearingSupported() const noexcept { return m_tearingSupported; }
     uint32_t AdapterIndex() const noexcept { return m_adapterIndex; }
     const std::string& AdapterName() const noexcept { return m_adapterName; }
+    int GpuThreadPriority() const noexcept { return m_gpuPriority; }
+    bool IsGpuPriorityElevated() const noexcept { return m_gpuPriority > 0; }
 
 private:
     Microsoft::WRL::ComPtr<IDXGIFactory2> m_factory;
@@ -44,6 +46,7 @@ private:
     bool m_tearingSupported = false;
     uint32_t m_adapterIndex = 0;
     std::string m_adapterName;
+    int m_gpuPriority = 0;
 };
 
 } // namespace asyncwarp

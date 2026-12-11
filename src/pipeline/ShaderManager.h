@@ -10,14 +10,20 @@ namespace asyncwarp {
 struct CompiledShaders {
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vsFullscreen;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> psReproject;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> psCompositeFinal;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csDownscaleLuma;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csSparseBlockMatch;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csUpdateHudMask;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csHudFillH;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csHudFillV;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csDilateFeatherHudMask;
 
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csUpdateHistoryCache;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csWriteHistorySlice;
+
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csPullDown;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csPushUp;
 };
 
 class ShaderManager {

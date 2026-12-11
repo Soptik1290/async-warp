@@ -104,8 +104,9 @@ void GpuProfiler::CollectAvailableResults(ID3D11DeviceContext* ctx) {
             readMs(static_cast<uint32_t>(Pass::OpticalFlow), m_latest.opticalFlowMs);
             readMs(static_cast<uint32_t>(Pass::HudMask), m_latest.hudMaskMs);
             readMs(static_cast<uint32_t>(Pass::HistoryCache), m_latest.historyCacheMs);
+            readMs(static_cast<uint32_t>(Pass::InpaintPullPush), m_latest.inpaintPullPushMs);
             readMs(static_cast<uint32_t>(Pass::Reproject), m_latest.reprojectMs);
-            m_latest.totalWarpPassMs = m_latest.reprojectMs;
+            m_latest.totalWarpPassMs = m_latest.reprojectMs + m_latest.inpaintPullPushMs;
         }
         fq.active = false;
     }

@@ -25,6 +25,7 @@ float ComputeMedian(std::vector<float>& vals) {
 void SensitivityCalibrator::Reset(float initialDegPerCount) noexcept {
     m_report = CalibrationReport{};
     m_report.degreesPerCount = std::clamp(initialDegPerCount, 0.001f, 0.5f);
+    m_warmupSamples.clear();
 }
 
 void SensitivityCalibrator::SetManualDegPerCount(float degPerCount) noexcept {
@@ -47,78 +48,112 @@ void SensitivityCalibrator::ProcessFlowSample(
 
     std::vector<float> xs;
     std::vector<float> ys;
+    std::vector<float> upperXs;
+    std::vector<float> lowerXs;
     xs.reserve(blockCount);
     ys.reserve(blockCount);
+    upperXs.reserve(blockCount / 2);
+    lowerXs.reserve(blockCount / 2);
 
+    const size_t halfBlocks = blockCount / 2;
     for (size_t i = 0; i < blockCount; ++i) {
         const auto& b = blocks[i];
-        if (b.confidence >= 0.35f && b.blockVar >= 0.0005f) {
+        if (b.confidence >= 0.40f && b.blockVar >= 0.0008f) {
             xs.push_back(b.dispPxX);
             ys.push_back(b.dispPxY);
+            if (i < halfBlocks) upperXs.push_back(b.dispPxX);
+            else lowerXs.push_back(b.dispPxX);
         }
     }
 
     m_report.validBlockCount = static_cast<uint32_t>(xs.size());
-    if (xs.size() < 8) {
+    if (xs.size() < 12) {
+        m_report.inlierBlockCount = 0;
+        m_report.highParallaxStrafe = false;
         return;
     }
 
     std::vector<float> xsCopy = xs;
     std::vector<float> ysCopy = ys;
-    const float medX = ComputeMedian(xsCopy);
-    const float medY = ComputeMedian(ysCopy);
+    const float rawMedX = ComputeMedian(xsCopy);
+    const float rawMedY = ComputeMedian(ysCopy);
 
-    // Check MAD consistency so moving objects/cutscenes don't corrupt calibration
+    std::vector<float> inlierX;
+    std::vector<float> inlierY;
     std::vector<float> absDevX;
+    inlierX.reserve(xs.size());
+    inlierY.reserve(ys.size());
     absDevX.reserve(xs.size());
-    for (float v : xs) absDevX.push_back(std::abs(v - medX));
+
+    for (size_t i = 0; i < xs.size(); ++i) {
+        absDevX.push_back(std::abs(xs[i] - rawMedX));
+        if (std::abs(xs[i] - rawMedX) <= 2.0f && std::abs(ys[i] - rawMedY) <= 2.0f) {
+            inlierX.push_back(xs[i]);
+            inlierY.push_back(ys[i]);
+        }
+    }
+
     const float madX = ComputeMedian(absDevX);
+    float bandDiff = 0.0f;
+    if (upperXs.size() >= 4 && lowerXs.size() >= 4) {
+        bandDiff = std::abs(ComputeMedian(upperXs) - ComputeMedian(lowerXs));
+    }
+    m_report.parallaxDivergencePx = (std::max)(madX, 0.5f * bandDiff);
+    m_report.highParallaxStrafe = (m_report.parallaxDivergencePx > 1.35f) || (inlierX.size() < 12);
 
-    m_report.lastMeasuredDispPxX = medX;
-    m_report.lastMeasuredDispPxY = medY;
-
-    if (freezeCalibration) {
+    m_report.inlierBlockCount = static_cast<uint32_t>(inlierX.size());
+    if (inlierX.size() < 12) {
+        m_report.lastMeasuredDispPxX = rawMedX;
+        m_report.lastMeasuredDispPxY = rawMedY;
+        ++m_report.rejectedOutliers;
         return;
     }
 
-    // Require meaningful mouse motion and coherent background rigid shift
+    const float medX = ComputeMedian(inlierX);
+    const float medY = ComputeMedian(inlierY);
+    m_report.lastMeasuredDispPxX = medX;
+    m_report.lastMeasuredDispPxY = medY;
+
+    const float tanHalfFovX = std::tan(0.5f * horizontalFovDeg * kDegToRad);
+    const float tanHalfFovY = tanHalfFovX / (std::max)(aspectRatio, 0.25f);
+    const float radPerPxX = (2.0f * tanHalfFovX) / static_cast<float>(flowW);
+    const float radPerPxY = (2.0f * tanHalfFovY) / static_cast<float>(flowH);
+
+    // OpticalFlow dispPx convention: LumaCurr(p + dispPx) ~= LumaPrev(p).
+    // Turning right (yaw > 0) shifts background left (medX < 0).
+    m_report.measuredYawDeg = std::atan(-medX * radPerPxX) * kRadToDeg;
+    m_report.measuredPitchDeg = std::atan(medY * radPerPxY) * kRadToDeg;
+
+    if (freezeCalibration || m_report.highParallaxStrafe) {
+        if (m_report.highParallaxStrafe && (std::abs(mouseDx) >= 8 || std::abs(mouseDy) >= 8)) {
+            ++m_report.rejectedOutliers;
+        }
+        return;
+    }
+
     const int absDx = std::abs(mouseDx);
     const int absDy = std::abs(mouseDy);
     if (absDx < 8 && absDy < 8) {
         return;
     }
-
-    if (madX > 2.5f) {
+    if (std::abs(medX) > 20.0f || std::abs(medY) > 13.0f) {
         ++m_report.rejectedOutliers;
         return;
     }
 
-    const float tanHalfFovX = std::tan(0.5f * horizontalFovDeg * kDegToRad);
-    const float tanHalfFovY = tanHalfFovX / (std::max)(aspectRatio, 0.25f);
-
-    // OpticalFlow dispPx convention: LumaCurr(p + dispPx) ~= LumaPrev(p).
-    // Turning right (mouseDx > 0) shifts background left (medX < 0).
-    const float radPerPxX = (2.0f * tanHalfFovX) / static_cast<float>(flowW);
-    const float radPerPxY = (2.0f * tanHalfFovY) / static_cast<float>(flowH);
-
-    // Prefer horizontal axis when dominant (avoids pitch clamp distortion)
     float sampleDegPerCount = 0.0f;
     bool validAxis = false;
 
-    if (absDx >= 10 && std::abs(medX) >= 0.6f) {
-        // Sign check: mouseDx and -medX must have the same sign
+    if (absDx >= absDy && absDx >= 10 && std::abs(medX) >= 0.8f) {
         const float expectedSign = static_cast<float>(mouseDx) * (-medX);
         if (expectedSign > 0.0f) {
-            const float yawDeg = std::atan(std::abs(medX) * radPerPxX) * kRadToDeg;
-            sampleDegPerCount = yawDeg / static_cast<float>(absDx);
+            sampleDegPerCount = std::abs(m_report.measuredYawDeg) / static_cast<float>(absDx);
             validAxis = true;
         }
-    } else if (absDy >= 10 && std::abs(medY) >= 0.6f) {
-        // Non-inverted: mouseDy < 0 (up) pitches camera up -> background moves down (medY > 0)
+    } else if (absDy >= 10 && std::abs(medY) >= 0.8f) {
         const float signedMouseY = invertY ? static_cast<float>(mouseDy) : static_cast<float>(-mouseDy);
         if (signedMouseY * medY > 0.0f) {
-            const float pitchDeg = std::atan(std::abs(medY) * radPerPxY) * kRadToDeg;
-            sampleDegPerCount = pitchDeg / static_cast<float>(absDy);
+            sampleDegPerCount = std::abs(m_report.measuredPitchDeg) / static_cast<float>(absDy);
             validAxis = true;
         }
     }
@@ -130,19 +165,35 @@ void SensitivityCalibrator::ProcessFlowSample(
 
     m_report.lastSampleDegPerCount = sampleDegPerCount;
 
-    // Outlier rejection once we have a few accepted samples (e.g., ADS zoom, teleports, menus)
-    if (m_report.acceptedSamples >= 4) {
-        const float ratio = sampleDegPerCount / m_report.degreesPerCount;
-        if (ratio < 0.45f || ratio > 2.2f) {
-            ++m_report.rejectedOutliers;
-            return;
+    if (m_report.acceptedSamples < 5) {
+        if (!m_warmupSamples.empty()) {
+            std::vector<float> tmp = m_warmupSamples;
+            const float warmMed = ComputeMedian(tmp);
+            const float ratio = sampleDegPerCount / warmMed;
+            if (ratio < 0.45f || ratio > 2.2f) {
+                ++m_report.rejectedOutliers;
+                return;
+            }
         }
+        m_warmupSamples.push_back(sampleDegPerCount);
+        ++m_report.acceptedSamples;
+
+        std::vector<float> tmp = m_warmupSamples;
+        m_report.degreesPerCount = std::clamp(ComputeMedian(tmp), 0.001f, 0.4f);
+        return;
     }
 
-    // Fast initial convergence, then smooth EMA
-    const float alpha = (m_report.acceptedSamples < 5) ? 0.35f : 0.12f;
-    m_report.degreesPerCount = m_report.degreesPerCount * (1.0f - alpha) + sampleDegPerCount * alpha;
-    m_report.degreesPerCount = std::clamp(m_report.degreesPerCount, 0.001f, 0.4f);
+    const float prevDeg = m_report.degreesPerCount;
+    const float ratio = sampleDegPerCount / prevDeg;
+    if (ratio < 0.55f || ratio > 1.80f) {
+        ++m_report.rejectedOutliers;
+        return;
+    }
+
+    constexpr float kAlpha = 0.08f;
+    float updated = prevDeg * (1.0f - kAlpha) + sampleDegPerCount * kAlpha;
+    updated = std::clamp(updated, prevDeg * 0.95f, prevDeg * 1.05f);
+    m_report.degreesPerCount = std::clamp(updated, 0.001f, 0.4f);
     ++m_report.acceptedSamples;
 }
 

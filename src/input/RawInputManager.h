@@ -50,7 +50,7 @@ private:
     void HandleRawInput(HRAWINPUT hRawInput) noexcept;
     void PushPacket(int64_t qpc, int32_t dx, int32_t dy) noexcept;
 
-    static constexpr size_t kCapacity = 2048;
+    static constexpr size_t kCapacity = 4096;
 
     mutable std::atomic_flag m_lock = ATOMIC_FLAG_INIT;
     std::array<MousePacket, kCapacity> m_ring{};

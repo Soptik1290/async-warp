@@ -9,6 +9,7 @@
 #include "overlay/OverscanManager.h"
 #include "pipeline/Dx11Device.h"
 #include "pipeline/GpuProfiler.h"
+#include "pipeline/LatencyCalibrator.h"
 #include "pipeline/ReprojectionPipeline.h"
 #include "pipeline/SensitivityCalibrator.h"
 
@@ -39,6 +40,13 @@ struct TelemetrySnapshot {
     float overlayRefreshFps = 0.0f;
     GpuPassTimings gpuTimings{};
     float estimatedInputToWarpLatencyMs = 0.0f;
+    float wgcJitterMs = 0.0f;
+    float estimatedSnapErrorPx = 0.0f;
+    float signedSnapErrorPx = 0.0f;
+    float lateLatchDelayMs = 0.0f;
+    float inputToScanoutAgeMs = 0.0f;
+    int gpuThreadPriority = 0;
+    bool usingSystemRelativeTime = false;
 
     int32_t currentDeltaX = 0;
     int32_t currentDeltaY = 0;
@@ -47,6 +55,7 @@ struct TelemetrySnapshot {
     float warpBlend = 1.0f;
 
     CalibrationReport calibration{};
+    LatencyReport latency{};
     MenuState menuState{};
 
     uint32_t captureWidth = 0;
@@ -71,6 +80,7 @@ public:
 
     void UpdateConfig(const AsyncWarpConfig& cfg);
     void ResetCalibration(float degPerCount);
+    void ResetLatencyCalibration(float latencyMs);
     void RequestForceShaderReload();
     void RequestClearHudMask();
     void RequestClearHistoryCache();
@@ -95,6 +105,8 @@ private:
     std::atomic<HWND> m_overlayHwnd{ nullptr };
     std::atomic<bool> m_resetCalibRequested{ false };
     std::atomic<float> m_resetCalibValue{ 0.022f };
+    std::atomic<bool> m_resetLatencyRequested{ false };
+    std::atomic<float> m_resetLatencyValue{ 8.0f };
     std::atomic<bool> m_forceReloadRequested{ false };
     std::atomic<bool> m_clearHudMaskRequested{ false };
     std::atomic<bool> m_clearHistoryRequested{ false };

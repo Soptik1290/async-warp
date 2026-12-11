@@ -11,6 +11,7 @@ struct GpuPassTimings {
     float opticalFlowMs = 0.0f;
     float hudMaskMs = 0.0f;
     float historyCacheMs = 0.0f;
+    float inpaintPullPushMs = 0.0f;
     float reprojectMs = 0.0f;
     float totalWarpPassMs = 0.0f;
 };
@@ -21,8 +22,9 @@ public:
         OpticalFlow = 0,
         HudMask = 1,
         HistoryCache = 2,
-        Reproject = 3,
-        Count = 4
+        InpaintPullPush = 3,
+        Reproject = 4,
+        Count = 5
     };
 
     bool Initialize(ID3D11Device* device);

@@ -1,6 +1,9 @@
 #include "capture/WgcCapture.h"
 #include "core/Logger.h"
 #include "core/Timer.h"
+#include "core/WindowEnumerator.h"
+
+#include <dwmapi.h>
 
 // Include order is strict for C++/WinRT + D3D11/WGC interop
 #include <Unknwn.h>
@@ -39,8 +42,10 @@ struct WgcCapture::Impl {
 
     std::mutex pendingMutex;
     wgc::Direct3D11CaptureFrame pendingFrame{ nullptr };
-    int64_t pendingQpc = 0;
+    int64_t pendingArrivalQpc = 0;
+    int64_t pendingSysRel100ns = 0;
 
+    HWND targetHwnd = nullptr;
     winrt::Windows::Graphics::SizeInt32 lastPoolSize{ 0, 0 };
     std::atomic<bool> active{ false };
     std::atomic<bool> targetClosed{ false };
@@ -51,12 +56,20 @@ struct WgcCapture::Impl {
         if (!frame) return;
 
         const int64_t nowQpc = QpcNow();
+        int64_t sysRel100ns = 0;
+        try {
+            sysRel100ns = frame.SystemRelativeTime().count();
+        } catch (...) {
+            sysRel100ns = 0;
+        }
+
         wgc::Direct3D11CaptureFrame stale{ nullptr };
         {
             std::lock_guard<std::mutex> lock(pendingMutex);
             stale = std::move(pendingFrame);
             pendingFrame = std::move(frame);
-            pendingQpc = nowQpc;
+            pendingArrivalQpc = nowQpc;
+            pendingSysRel100ns = sysRel100ns;
         }
         if (stale) {
             stale.Close();
@@ -127,6 +140,7 @@ bool WgcCapture::Start(ID3D11Device* device, HWND targetHwnd) {
             return false;
         }
 
+        m_impl->targetHwnd = targetHwnd;
         m_impl->item = std::move(item);
         m_impl->lastPoolSize = size;
         m_impl->targetClosed.store(false);
@@ -182,7 +196,8 @@ void WgcCapture::Stop() {
             try { m_impl->pendingFrame.Close(); } catch (...) {}
             m_impl->pendingFrame = nullptr;
         }
-        m_impl->pendingQpc = 0;
+        m_impl->pendingArrivalQpc = 0;
+        m_impl->pendingSysRel100ns = 0;
     }
 
     if (m_impl->framePool && m_impl->frameArrivedToken.value != 0) {
@@ -204,6 +219,7 @@ void WgcCapture::Stop() {
     }
     m_impl->item = nullptr;
     m_impl->winrtDevice = nullptr;
+    m_impl->targetHwnd = nullptr;
     m_impl->lastPoolSize = { 0, 0 };
 }
 
@@ -227,13 +243,15 @@ bool WgcCapture::TryAcquireLatestFrame(
 
     wgc::Direct3D11CaptureFrame frame{ nullptr };
     int64_t arrivalQpc = 0;
+    int64_t sysRel100ns = 0;
     {
         std::lock_guard<std::mutex> lock(m_impl->pendingMutex);
         if (!m_impl->pendingFrame) {
             return false;
         }
         frame = std::move(m_impl->pendingFrame);
-        arrivalQpc = m_impl->pendingQpc;
+        arrivalQpc = m_impl->pendingArrivalQpc;
+        sysRel100ns = m_impl->pendingSysRel100ns;
     }
 
     bool copied = false;
@@ -257,8 +275,52 @@ bool WgcCapture::TryAcquireLatestFrame(
                 D3D11_TEXTURE2D_DESC srcDesc{};
                 srcTex->GetDesc(&srcDesc);
 
-                const uint32_t copyW = (std::min)(srcDesc.Width, static_cast<uint32_t>(contentSize.Width));
-                const uint32_t copyH = (std::min)(srcDesc.Height, static_cast<uint32_t>(contentSize.Height));
+                const uint32_t rawW = (std::min)(srcDesc.Width, static_cast<uint32_t>(contentSize.Width));
+                const uint32_t rawH = (std::min)(srcDesc.Height, static_cast<uint32_t>(contentSize.Height));
+
+                uint32_t cropLeft = 0;
+                uint32_t cropTop = 0;
+                uint32_t copyW = rawW;
+                uint32_t copyH = rawH;
+
+                if (rawW > 0 && rawH > 0 && m_impl->targetHwnd && IsWindow(m_impl->targetHwnd)) {
+                    RECT clientScreen{};
+                    RECT winRect{};
+                    RECT extRect{};
+                    const bool hasClient = WindowEnumerator::GetWindowClientRectOnScreen(m_impl->targetHwnd, clientScreen);
+                    const bool hasWin = (GetWindowRect(m_impl->targetHwnd, &winRect) != FALSE);
+                    const bool hasExt = SUCCEEDED(DwmGetWindowAttribute(
+                        m_impl->targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &extRect, sizeof(extRect)));
+
+                    if (hasClient && (hasExt || hasWin)) {
+                        RECT originRect = hasExt ? extRect : winRect;
+                        if (hasExt && hasWin) {
+                            const int extW = extRect.right - extRect.left;
+                            const int extH = extRect.bottom - extRect.top;
+                            const int winW = winRect.right - winRect.left;
+                            const int winH = winRect.bottom - winRect.top;
+                            const int errExt = std::abs(extW - static_cast<int>(rawW)) + std::abs(extH - static_cast<int>(rawH));
+                            const int errWin = std::abs(winW - static_cast<int>(rawW)) + std::abs(winH - static_cast<int>(rawH));
+                            if (errWin < errExt) {
+                                originRect = winRect;
+                            }
+                        }
+
+                        const int offL = static_cast<int>(clientScreen.left - originRect.left);
+                        const int offT = static_cast<int>(clientScreen.top - originRect.top);
+                        const int cliW = static_cast<int>(clientScreen.right - clientScreen.left);
+                        const int cliH = static_cast<int>(clientScreen.bottom - clientScreen.top);
+
+                        if (offL >= 0 && offT >= 0 &&
+                            offL < static_cast<int>(rawW) && offT < static_cast<int>(rawH) &&
+                            cliW > 16 && cliH > 16) {
+                            cropLeft = static_cast<uint32_t>(offL);
+                            cropTop = static_cast<uint32_t>(offT);
+                            copyW = (std::min)(static_cast<uint32_t>(cliW), rawW - cropLeft);
+                            copyH = (std::min)(static_cast<uint32_t>(cliH), rawH - cropTop);
+                        }
+                    }
+                }
 
                 if (copyW > 0 && copyH > 0) {
                     bool needCreate = (*inOutDestTex == nullptr);
@@ -292,16 +354,29 @@ bool WgcCapture::TryAcquireLatestFrame(
 
                     if (*inOutDestTex) {
                         D3D11_BOX box{};
-                        box.left = 0;
-                        box.top = 0;
+                        box.left = cropLeft;
+                        box.top = cropTop;
                         box.front = 0;
-                        box.right = copyW;
-                        box.bottom = copyH;
+                        box.right = cropLeft + copyW;
+                        box.bottom = cropTop + copyH;
                         box.back = 1;
                         ctx->CopySubresourceRegion(*inOutDestTex, 0, 0, 0, 0, srcTex.Get(), 0, &box);
                         outInfo.width = copyW;
                         outInfo.height = copyH;
                         outInfo.arrivalQpc = arrivalQpc;
+
+                        int64_t sysQpc = arrivalQpc;
+                        bool usedSysRel = false;
+                        if (sysRel100ns > 0) {
+                            const int64_t candidate = static_cast<int64_t>(
+                                (static_cast<double>(sysRel100ns) / 10'000'000.0) * static_cast<double>(QpcFrequency()));
+                            if (std::abs(QpcToMs(arrivalQpc - candidate)) < 250.0) {
+                                sysQpc = candidate;
+                                usedSysRel = true;
+                            }
+                        }
+                        outInfo.systemRelativeQpc = sysQpc;
+                        outInfo.usedSystemRelativeTime = usedSysRel;
                         copied = true;
                     }
                 }

@@ -3,6 +3,7 @@
 #include "core/WindowEnumerator.h"
 
 #include <avrt.h>
+#include <dwmapi.h>
 #include <objbase.h>
 #include <algorithm>
 #include <cmath>
@@ -82,6 +83,11 @@ void ReprojectionEngine::ResetCalibration(float degPerCount) {
     m_resetCalibRequested.store(true);
 }
 
+void ReprojectionEngine::ResetLatencyCalibration(float latencyMs) {
+    m_resetLatencyValue.store(latencyMs);
+    m_resetLatencyRequested.store(true);
+}
+
 void ReprojectionEngine::RequestForceShaderReload() {
     m_forceReloadRequested.store(true);
 }
@@ -141,8 +147,10 @@ void ReprojectionEngine::RenderThreadMain() {
     OverscanManager overscan;
     MenuDetector menuDetector;
     SensitivityCalibrator calibrator;
+    LatencyCalibrator latencyCalibrator;
 
     calibrator.Reset(cfg.degreesPerCount);
+    latencyCalibrator.Reset(cfg.latencyCompensationMs);
     menuDetector.Reset();
 
     auto publishError = [&](const std::string& msg) {
@@ -199,9 +207,16 @@ void ReprojectionEngine::RenderThreadMain() {
     }
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingCaptureTex;
-    int64_t lastEffectiveFrameQpc = QpcNow();
-    int64_t prevEffectiveFrameQpc = lastEffectiveFrameQpc;
-    int64_t lastCaptureArrivalQpc = 0;
+    int64_t lastCaptureBaseQpc = 0;
+    int64_t prevCaptureBaseQpc = 0;
+    bool lastUsedSysRelTime = false;
+
+    double avgFrameIntervalMs = 33.33;
+    float measuredJitterMs = 0.0f;
+    float residualRateUvPerSecX = 0.0f;
+    float residualRateUvPerSecY = 0.0f;
+    float measuredLateLatchDelayMs = 0.0f;
+    int64_t predictedScanoutQpc = 0;
 
     int64_t lastLoopQpc = QpcNow();
     int64_t fpsWindowStartQpc = lastLoopQpc;
@@ -253,6 +268,9 @@ void ReprojectionEngine::RenderThreadMain() {
         if (m_resetCalibRequested.exchange(false)) {
             calibrator.Reset(m_resetCalibValue.load());
         }
+        if (m_resetLatencyRequested.exchange(false)) {
+            latencyCalibrator.Reset(m_resetLatencyValue.load());
+        }
         if (m_forceReloadRequested.exchange(false)) {
             pipeline.ForceReloadShaders();
         }
@@ -269,6 +287,39 @@ void ReprojectionEngine::RenderThreadMain() {
         // Wait on Flip-Model SwapChain latency object before warping
         overlay.WaitForNextFrame(50);
 
+        // Late Latching (JIT Scanout Pacing): wait until shortly before next VBlank scanout
+        // before latching Raw Input mouse delta and dispatching the warp pass.
+        measuredLateLatchDelayMs = 0.0f;
+        predictedScanoutQpc = 0;
+        if (cfg.lateLatchingEnabled && cfg.presentMode == PresentMode::VSyncMonitorRefresh) {
+            DWM_TIMING_INFO dti{};
+            dti.cbSize = sizeof(dti);
+            if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &dti)) &&
+                dti.qpcVBlank > 0 && dti.qpcRefreshPeriod > 0) {
+                const int64_t nowQpc = QpcNow();
+                const int64_t period = static_cast<int64_t>(dti.qpcRefreshPeriod);
+                int64_t nextVb = static_cast<int64_t>(dti.qpcVBlank);
+                if (nextVb <= nowQpc) {
+                    const int64_t steps = (nowQpc - nextVb) / period + 1;
+                    nextVb += steps * period;
+                }
+                predictedScanoutQpc = nextVb;
+                const int64_t safetyTicks = MsToQpc(static_cast<double>(std::clamp(cfg.scanoutSafetyMarginMs, 0.1f, 2.5f)));
+                const int64_t targetDispatch = nextVb - safetyTicks;
+                if (targetDispatch > nowQpc && QpcToMs(targetDispatch - nowQpc) < 12.0) {
+                    const int64_t latchWaitStart = nowQpc;
+                    for (;;) {
+                        const int64_t cur = QpcNow();
+                        if (cur >= targetDispatch) break;
+                        const double remMs = QpcToMs(targetDispatch - cur);
+                        if (remMs > 1.8) Sleep(1);
+                        else YieldProcessor();
+                    }
+                    measuredLateLatchDelayMs = static_cast<float>(QpcToMs(QpcNow() - latchWaitStart));
+                }
+            }
+        }
+
         const int64_t loopStartQpc = QpcNow();
         const float dtSec = static_cast<float>(QpcToSec(loopStartQpc - lastLoopQpc));
         lastLoopQpc = loopStartQpc;
@@ -279,10 +330,16 @@ void ReprojectionEngine::RenderThreadMain() {
             targetHwnd, cfg.forceFullMonitorOverlay || cfg.overscanEnabled);
         overlay.UpdateBounds(overlayRect);
 
-        // Update calibrator manual sensitivity if auto-calibrate is disabled
         if (!cfg.autoCalibrateSensitivity) {
             calibrator.SetManualDegPerCount(cfg.degreesPerCount);
         }
+        if (!cfg.autoCalibrateLatency) {
+            latencyCalibrator.SetManualLatencyMs(cfg.latencyCompensationMs);
+        }
+
+        const float activeLatencyMs = cfg.autoCalibrateLatency
+            ? latencyCalibrator.Report().autoLatencyMs
+            : cfg.latencyCompensationMs;
 
         profiler.CollectAvailableResults(dx.Context());
         profiler.BeginFrame(dx.Context());
@@ -291,12 +348,29 @@ void ReprojectionEngine::RenderThreadMain() {
         CapturedFrameInfo capInfo{};
         if (capture.TryAcquireLatestFrame(dx.Device(), dx.Context(), stagingCaptureTex.GetAddressOf(), capInfo)) {
             ++capturedFramesInWindow;
-            lastCaptureArrivalQpc = capInfo.arrivalQpc;
 
-            const int64_t effectiveQpc = capInfo.arrivalQpc - MsToQpc(cfg.latencyCompensationMs);
-            const MouseDelta betweenDelta = m_rawInput.QueryDeltaBetween(lastEffectiveFrameQpc, effectiveQpc);
-            prevEffectiveFrameQpc = lastEffectiveFrameQpc;
-            lastEffectiveFrameQpc = effectiveQpc;
+            const bool useSysRel = (cfg.timestampSource == TimestampSource::WgcSystemRelativeTime) &&
+                                   capInfo.usedSystemRelativeTime;
+            const int64_t baseQpc = useSysRel ? capInfo.systemRelativeQpc : capInfo.arrivalQpc;
+            lastUsedSysRelTime = useSysRel;
+
+            float frameDtSec = 0.033f;
+            if (lastCaptureBaseQpc > 0 && baseQpc > lastCaptureBaseQpc) {
+                const double intervalMs = QpcToMs(baseQpc - lastCaptureBaseQpc);
+                if (intervalMs > 1.0 && intervalMs < 250.0) {
+                    const double devMs = std::abs(intervalMs - avgFrameIntervalMs);
+                    avgFrameIntervalMs = avgFrameIntervalMs * 0.90 + intervalMs * 0.10;
+                    measuredJitterMs = static_cast<float>(measuredJitterMs * 0.85 + devMs * 0.15);
+                    frameDtSec = static_cast<float>(intervalMs * 0.001);
+                }
+            }
+            prevCaptureBaseQpc = lastCaptureBaseQpc;
+            lastCaptureBaseQpc = baseQpc;
+
+            const int64_t latencyTicks = MsToQpc(static_cast<double>(activeLatencyMs));
+            const MouseDelta betweenDelta = (prevCaptureBaseQpc > 0)
+                ? m_rawInput.QueryDeltaBetween(prevCaptureBaseQpc - latencyTicks, baseQpc - latencyTicks)
+                : MouseDelta{};
 
             const float activeDegPerCount = cfg.autoCalibrateSensitivity
                 ? calibrator.Report().degreesPerCount
@@ -307,14 +381,72 @@ void ReprojectionEngine::RenderThreadMain() {
                 stagingCaptureTex.Get(),
                 betweenDelta.dx,
                 betweenDelta.dy,
+                prevCaptureBaseQpc,
+                baseQpc,
+                frameDtSec,
                 cfg,
                 uvBounds,
                 activeDegPerCount,
                 &profiler);
         }
 
-        // Non-blocking calibration readback
-        pipeline.PollOpticalFlowCalibration(dx.Context(), calibrator, cfg);
+        // Non-blocking calibration readback -> runs ONLY when GPU OpticalFlow actually finished
+        CompletedFlowSample completedFlow{};
+        if (pipeline.PollOpticalFlowCalibration(dx.Context(), calibrator, cfg, &completedFlow)) {
+            const float activeDegPerCount = cfg.autoCalibrateSensitivity
+                ? completedFlow.calibration.degreesPerCount
+                : cfg.degreesPerCount;
+
+            if (completedFlow.calibration.inlierBlockCount >= 12) {
+                latencyCalibrator.ProcessObservation(
+                    m_rawInput,
+                    completedFlow.prevBaseQpc,
+                    completedFlow.currBaseQpc,
+                    completedFlow.calibration.measuredYawDeg,
+                    completedFlow.calibration.measuredPitchDeg,
+                    activeDegPerCount,
+                    cfg.horizontalFovDeg,
+                    overlay.Width(),
+                    completedFlow.calibration.highParallaxStrafe,
+                    cfg.autoCalibrateLatency,
+                    cfg.freezeLatencyCalibration);
+            }
+
+            // Optional residual translational strafe rate (flow minus mouse-predicted rotation)
+            if (cfg.strafeCompEnabled && completedFlow.calibration.inlierBlockCount >= 12 &&
+                completedFlow.frameDtSec > 0.002f) {
+                const float tanHalfFovX = (std::max)(std::tan(0.5f * cfg.horizontalFovDeg * kDegToRad), 0.1f);
+                const float aspect = static_cast<float>((std::max)(1u, overlay.Width())) /
+                                     static_cast<float>((std::max)(1u, overlay.Height()));
+                const float tanHalfFovY = tanHalfFovX / (std::max)(aspect, 0.25f);
+                const int64_t latTicks = MsToQpc(static_cast<double>(activeLatencyMs));
+                const MouseDelta matchedDelta = m_rawInput.QueryDeltaBetween(
+                    completedFlow.prevBaseQpc - latTicks,
+                    completedFlow.currBaseQpc - latTicks);
+
+                const float predYawRad = static_cast<float>(matchedDelta.dx) * activeDegPerCount * kDegToRad;
+                const float predDispPxX = -std::tan(predYawRad) / (2.0f * tanHalfFovX) *
+                                          static_cast<float>(ReprojectionPipeline::kFlowW);
+                const float predPitchRad = (cfg.invertY ? static_cast<float>(matchedDelta.dy) : static_cast<float>(-matchedDelta.dy))
+                                           * activeDegPerCount * kDegToRad;
+                const float predDispPxY = std::tan(predPitchRad) / (2.0f * tanHalfFovY) *
+                                          static_cast<float>(ReprojectionPipeline::kFlowH);
+
+                const float resPxX = completedFlow.calibration.lastMeasuredDispPxX - predDispPxX;
+                const float resPxY = completedFlow.calibration.lastMeasuredDispPxY - predDispPxY;
+                const float targetRateX = (std::abs(resPxX) >= 0.5f)
+                    ? (resPxX / static_cast<float>(ReprojectionPipeline::kFlowW)) / completedFlow.frameDtSec
+                    : 0.0f;
+                const float targetRateY = (std::abs(resPxY) >= 0.5f)
+                    ? (resPxY / static_cast<float>(ReprojectionPipeline::kFlowH)) / completedFlow.frameDtSec
+                    : 0.0f;
+                residualRateUvPerSecX = residualRateUvPerSecX * 0.65f + targetRateX * 0.35f;
+                residualRateUvPerSecY = residualRateUvPerSecY * 0.65f + targetRateY * 0.35f;
+            } else {
+                residualRateUvPerSecX = 0.0f;
+                residualRateUvPerSecY = 0.0f;
+            }
+        }
 
         // Update menu/cursor pause state
         const MenuState menuState = menuDetector.Update(
@@ -324,10 +456,12 @@ void ReprojectionEngine::RenderThreadMain() {
             dtSec);
 
         // Read freshest accumulated Raw Input mouse delta right before warping!
-        // Re-evaluate latencyCompensationMs live every frame from lastCaptureArrivalQpc.
-        const int64_t liveEffectiveFrameQpc = (lastCaptureArrivalQpc > 0)
-            ? (lastCaptureArrivalQpc - MsToQpc(cfg.latencyCompensationMs))
-            : lastEffectiveFrameQpc;
+        const float currentLatencyMs = cfg.autoCalibrateLatency
+            ? latencyCalibrator.Report().autoLatencyMs
+            : cfg.latencyCompensationMs;
+        const int64_t liveEffectiveFrameQpc = (lastCaptureBaseQpc > 0)
+            ? (lastCaptureBaseQpc - MsToQpc(static_cast<double>(currentLatencyMs)))
+            : QpcNow();
         const int64_t preWarpQpc = QpcNow();
         const MouseDelta freshDelta = m_rawInput.QueryDeltaSince(liveEffectiveFrameQpc);
 
@@ -344,6 +478,14 @@ void ReprojectionEngine::RenderThreadMain() {
         rawYawRad = std::clamp(rawYawRad, -maxWarpRad, maxWarpRad) * menuState.warpBlend;
         rawPitchRad = std::clamp(rawPitchRad, -maxWarpRad, maxWarpRad) * menuState.warpBlend;
 
+        float resStrafeUvX = 0.0f;
+        float resStrafeUvY = 0.0f;
+        if (cfg.strafeCompEnabled && lastCaptureBaseQpc > 0) {
+            const float sinceFrameSec = std::clamp(static_cast<float>(QpcToSec(preWarpQpc - lastCaptureBaseQpc)), 0.0f, 0.045f);
+            resStrafeUvX = std::clamp(residualRateUvPerSecX * sinceFrameSec * cfg.strafeCompStrength * menuState.warpBlend, -0.04f, 0.04f);
+            resStrafeUvY = std::clamp(residualRateUvPerSecY * sinceFrameSec * cfg.strafeCompStrength * menuState.warpBlend, -0.04f, 0.04f);
+        }
+
         // Pass A: Reproject & Present
         pipeline.RenderReprojected(
             dx.Context(),
@@ -352,6 +494,9 @@ void ReprojectionEngine::RenderThreadMain() {
             overlay.Height(),
             rawYawRad,
             rawPitchRad,
+            resStrafeUvX,
+            resStrafeUvY,
+            preWarpQpc,
             cfg,
             uvBounds,
             &profiler);
@@ -396,6 +541,15 @@ void ReprojectionEngine::RenderThreadMain() {
             // Input-to-Warp latency: time from reading freshest mouse input to Present return + GPU warp time
             const float cpuDispatchToPresentMs = static_cast<float>(QpcToMs(postPresentQpc - preWarpQpc));
             m_telemetry.estimatedInputToWarpLatencyMs = cpuDispatchToPresentMs + profiler.LatestTimings().totalWarpPassMs;
+            m_telemetry.wgcJitterMs = measuredJitterMs;
+            m_telemetry.signedSnapErrorPx = latencyCalibrator.Report().signedSnapErrorPx;
+            m_telemetry.estimatedSnapErrorPx = latencyCalibrator.Report().snapErrorRmsPx;
+            m_telemetry.lateLatchDelayMs = measuredLateLatchDelayMs;
+            m_telemetry.inputToScanoutAgeMs = (predictedScanoutQpc > preWarpQpc)
+                ? static_cast<float>(QpcToMs(predictedScanoutQpc - preWarpQpc))
+                : m_telemetry.estimatedInputToWarpLatencyMs;
+            m_telemetry.gpuThreadPriority = dx.GpuThreadPriority();
+            m_telemetry.usingSystemRelativeTime = lastUsedSysRelTime;
 
             m_telemetry.currentDeltaX = freshDelta.dx;
             m_telemetry.currentDeltaY = freshDelta.dy;
@@ -403,6 +557,7 @@ void ReprojectionEngine::RenderThreadMain() {
             m_telemetry.currentWarpPitchDeg = rawPitchRad * kRadToDeg;
             m_telemetry.warpBlend = menuState.warpBlend;
             m_telemetry.calibration = calibrator.Report();
+            m_telemetry.latency = latencyCalibrator.Report();
             m_telemetry.menuState = menuState;
             m_telemetry.captureWidth = capInfo.width > 0 ? capInfo.width : m_telemetry.captureWidth;
             m_telemetry.captureHeight = capInfo.height > 0 ? capInfo.height : m_telemetry.captureHeight;

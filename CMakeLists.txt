@@ -80,6 +80,7 @@ add_executable(AsyncWarp WIN32
     src/pipeline/ShaderManager.cpp
     src/pipeline/GpuProfiler.cpp
     src/pipeline/SensitivityCalibrator.cpp
+    src/pipeline/LatencyCalibrator.cpp
     src/pipeline/ReprojectionPipeline.cpp
     src/pipeline/ReprojectionEngine.cpp
     src/ui/ControlPanel.cpp

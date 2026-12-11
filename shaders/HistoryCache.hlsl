@@ -88,11 +88,11 @@ void CSUpdateHistoryCache(uint3 dtid : SV_DispatchThreadID)
             hud = gHudMask.SampleLevel(gLinearClamp, uv01, 0);
         }
 
-        // Only write unmasked background scenery into history cache
-        if (hud < hudThreshold)
+        // Exclude HUD strictly so static HUD never bleeds into the background panorama cache
+        float strictHudCutoff = min(hudThreshold, 0.35);
+        if (hudMaskEnabled < 0.5 || hud <= strictHudCutoff)
         {
             float3 currRGB = gFrameCurr.SampleLevel(gLinearClamp, sampleUV, 0).rgb;
-            // Blend new frame cleanly over existing history
             float4 res = float4(currRGB, 1.0);
             gHistoryOut[dtid.xy] = res;
             return;

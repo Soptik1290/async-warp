@@ -129,8 +129,26 @@ bool Dx11Device::Initialize(uint32_t adapterIndex) {
         mt->SetMultithreadProtected(TRUE);
     }
 
-    AW_LOG_INFO("D3D11 initialized on adapter [%u] %s (tearing=%s)",
-                m_adapterIndex, m_adapterName.c_str(), m_tearingSupported ? "yes" : "no");
+    // Request highest GPU scheduling priority (+7) when permitted
+    m_gpuPriority = 0;
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
+    if (SUCCEEDED(m_device.As(&dxgiDev))) {
+        HRESULT prioHr = dxgiDev->SetGPUThreadPriority(7);
+        if (SUCCEEDED(prioHr)) {
+            INT readBack = 0;
+            if (SUCCEEDED(dxgiDev->GetGPUThreadPriority(&readBack))) {
+                m_gpuPriority = static_cast<int>(readBack);
+            } else {
+                m_gpuPriority = 7;
+            }
+            AW_LOG_INFO("GPU thread priority set to %d", m_gpuPriority);
+        } else {
+            AW_LOG_INFO("GPU thread priority +7 not granted (HRESULT 0x%08X); using default priority 0", prioHr);
+        }
+    }
+
+    AW_LOG_INFO("D3D11 initialized on adapter [%u] %s (tearing=%s, gpuPrio=%d)",
+                m_adapterIndex, m_adapterName.c_str(), m_tearingSupported ? "yes" : "no", m_gpuPriority);
     return true;
 }
 
@@ -139,6 +157,7 @@ void Dx11Device::Shutdown() {
     m_device.Reset();
     m_factory.Reset();
     m_tearingSupported = false;
+    m_gpuPriority = 0;
 }
 
 } // namespace asyncwarp

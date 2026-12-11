@@ -16,8 +16,13 @@ struct CalibrationReport {
     float degreesPerCount = 0.022f;
     float lastMeasuredDispPxX = 0.0f;
     float lastMeasuredDispPxY = 0.0f;
+    float measuredYawDeg = 0.0f;
+    float measuredPitchDeg = 0.0f;
+    float parallaxDivergencePx = 0.0f;
+    bool highParallaxStrafe = false;
     float lastSampleDegPerCount = 0.0f;
     uint32_t validBlockCount = 0;
+    uint32_t inlierBlockCount = 0;
     uint32_t acceptedSamples = 0;
     uint32_t rejectedOutliers = 0;
 };
@@ -44,6 +49,7 @@ public:
 
 private:
     CalibrationReport m_report{};
+    std::vector<float> m_warmupSamples;
 };
 
 } // namespace asyncwarp

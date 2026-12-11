@@ -6,6 +6,7 @@
 #include "input/RawInputManager.h"
 #include "pipeline/Dx11Device.h"
 #include "pipeline/GpuProfiler.h"
+#include "pipeline/LatencyCalibrator.h"
 #include "pipeline/ReprojectionEngine.h"
 #include "pipeline/ReprojectionPipeline.h"
 #include "pipeline/SensitivityCalibrator.h"
@@ -87,17 +88,21 @@ int RunSelfTest() {
                 const float v2 = std::sin(sx * 0.37f + 1.1f) * std::sin(sy * 0.29f + 0.4f);
                 const float checker = ((static_cast<int>(std::floor(sx / 24.0f)) +
                                         static_cast<int>(std::floor(sy / 24.0f))) & 1) ? 0.25f : -0.25f;
-                float lum = std::clamp(0.5f + 0.22f * v1 + 0.18f * v2 + checker, 0.05f, 0.95f);
+                float lum = std::clamp(0.5f + 0.22f * v1 + 0.18f * v2 + checker, 0.12f, 0.95f);
 
                 uint8_t r = static_cast<uint8_t>(lum * 220.0f);
-                uint8_t g = static_cast<uint8_t>(std::clamp(lum * 190.0f + 25.0f * std::sin(sx * 0.07f), 0.0f, 255.0f));
-                uint8_t b = static_cast<uint8_t>(std::clamp(lum * 230.0f + 20.0f * std::cos(sy * 0.09f), 0.0f, 255.0f));
+                uint8_t g = static_cast<uint8_t>(std::clamp(lum * 190.0f + 25.0f * std::sin(sx * 0.07f), 12.0f, 255.0f));
+                uint8_t b = static_cast<uint8_t>(std::clamp(lum * 230.0f + 20.0f * std::cos(sy * 0.09f), 12.0f, 255.0f));
 
-                // Static HUD box in top-left corner (40..110, 30..70)
+                // Static HUD radar/crosshair element in top-left corner (40..110, 30..70) with high-contrast border & ticks
                 if (includeStaticHud && x >= 40 && x < 110 && y >= 30 && y < 70) {
-                    r = 240;
-                    g = 210;
-                    b = 35;
+                    const bool onBorder = (x <= 42 || x >= 107 || y <= 32 || y >= 67);
+                    const bool onCross = (x == 75 || y == 50);
+                    if (onBorder || onCross) {
+                        r = 250; g = 220; b = 40;
+                    } else {
+                        r = 18; g = 24; b = 34;
+                    }
                 }
 
                 pixels[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
@@ -139,15 +144,21 @@ int RunSelfTest() {
     calib.Reset(0.015f);
 
     float lastFlowMedX = 0.0f;
+    const int64_t tBase2 = QpcNow();
     for (int step = 0; step < 12; ++step) {
         const float shift640 = -24.0f * static_cast<float>(step);
         auto frameTex = createPatternTex(shift640, 0.0f, true);
+        const int64_t prevQpc = tBase2 + MsToQpc(static_cast<double>(step - 1) * 33.333);
+        const int64_t currQpc = tBase2 + MsToQpc(static_cast<double>(step) * 33.333);
         profiler.BeginFrame(dx.Context());
         pipeline.ProcessNewGameFrame(
             dx.Context(),
             frameTex.Get(),
             (step == 0) ? 0 : 200,
             0,
+            prevQpc,
+            currQpc,
+            0.033f,
             cfg,
             uvBounds,
             calib.Report().degreesPerCount,
@@ -186,8 +197,144 @@ int RunSelfTest() {
     AW_LOG_INFO("[PASS] Test 2: OpticalFlow dispX=%.3f px (expected -6.0), calibrated=%.5f deg/count.",
                 lastFlowMedX, calib.Report().degreesPerCount);
 
-    // Test 3: Readback HUD Persistence Mask and verify static HUD vs moving background separation
+    // Test 2b: Periodic Grid Optical Flow + Outlier Rejection (no 2x-3x sensitivity jump)
     {
+        auto createPeriodicGridTex = [&](float shiftX) -> ComPtr<ID3D11Texture2D> {
+            std::vector<uint32_t> pixels(W * H, 0);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const float sx = static_cast<float>(x) - shiftX;
+                    const float sy = static_cast<float>(y);
+                    // Repeating 32px grid + subtle unique large-scale modulation so non-periodic anchors win ratio test
+                    const int gx = static_cast<int>(std::floor(sx)) & 31;
+                    const int gy = static_cast<int>(std::floor(sy)) & 31;
+                    const bool onLine = (gx < 3 || gy < 3);
+                    const float uniqueMod = 0.5f + 0.35f * std::sin(sx * 0.043f + sy * 0.031f)
+                                                 + 0.15f * std::cos(sx * 0.087f - sy * 0.053f);
+                    float lum = onLine ? 0.85f : (0.18f + 0.42f * uniqueMod);
+                    uint8_t r = static_cast<uint8_t>(std::clamp(lum * 220.0f, 0.0f, 255.0f));
+                    uint8_t g = static_cast<uint8_t>(std::clamp(lum * 230.0f, 0.0f, 255.0f));
+                    uint8_t b = static_cast<uint8_t>(std::clamp(lum * 245.0f, 0.0f, 255.0f));
+                    pixels[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+                                        (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+                }
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{ pixels.data(), W * 4u, 0 };
+            ComPtr<ID3D11Texture2D> tex;
+            dx.Device()->CreateTexture2D(&td, &init, &tex);
+            return tex;
+        };
+
+        SensitivityCalibrator calib2b;
+        calib2b.Reset(0.022f);
+        float maxSeenDeg = 0.0f;
+        float minSeenDeg = 10.0f;
+
+        const int64_t tBase2b = QpcNow();
+        for (int step = 0; step < 14; ++step) {
+            const float shift640 = -24.0f * static_cast<float>(step);
+            auto tex = createPeriodicGridTex(shift640);
+            const int64_t prevQpc = tBase2b + MsToQpc(static_cast<double>(step - 1) * 33.333);
+            const int64_t currQpc = tBase2b + MsToQpc(static_cast<double>(step) * 33.333);
+            pipeline.ProcessNewGameFrame(
+                dx.Context(), tex.Get(), (step == 0) ? 0 : 200, 0,
+                prevQpc, currQpc, 0.033f, cfg, uvBounds,
+                calib2b.Report().degreesPerCount, &profiler);
+
+            if (step >= 1) {
+                std::array<FlowBlockResult, ReprojectionPipeline::kFlowBlockCount> blocks{};
+                pipeline.ReadbackFlowBlocksSync(dx.Context(), blocks);
+                // Inject 10 wild outlier blocks (simulating periodic aliases / moving foreground objects)
+                for (size_t k = 0; k < 10; ++k) {
+                    blocks[k * 5].dispPxX = -19.5f;
+                    blocks[k * 5].confidence = 0.95f;
+                    blocks[k * 5].blockVar = 0.05f;
+                }
+                // Also inject 2 frames with wild mouse count spike (should be rejected by outlier/±5% clamp)
+                const int32_t injectedDx = (step == 7 || step == 10) ? 45 : 200;
+                calib2b.ProcessFlowSample(
+                    blocks.data(), blocks.size(), injectedDx, 0,
+                    cfg.horizontalFovDeg, static_cast<float>(W) / static_cast<float>(H),
+                    ReprojectionPipeline::kFlowW, ReprojectionPipeline::kFlowH, false, false);
+                maxSeenDeg = (std::max)(maxSeenDeg, calib2b.Report().degreesPerCount);
+                minSeenDeg = (std::min)(minSeenDeg, calib2b.Report().degreesPerCount);
+            }
+        }
+
+        const float gtDeg = 0.02145f;
+        const float relErr = std::abs(calib2b.Report().degreesPerCount - gtDeg) / gtDeg;
+        if (relErr > 0.03f || maxSeenDeg > gtDeg * 1.10f || minSeenDeg < gtDeg * 0.85f) {
+            AW_LOG_ERROR("FAIL: Test 2b periodic/outlier stability failed (final=%.5f, range=[%.5f..%.5f], relErr=%.2f%%)",
+                         calib2b.Report().degreesPerCount, minSeenDeg, maxSeenDeg, relErr * 100.0f);
+            return 1;
+        }
+        AW_LOG_INFO("[PASS] Test 2b: Periodic grid + outlier stability (final=%.5f, err=%.2f%%, max=%.5f).",
+                    calib2b.Report().degreesPerCount, relErr * 100.0f, maxSeenDeg);
+    }
+
+    // Test 3 & 3b: HUD Persistence Mask (Static HUD > 0.70, Moving Textured < 0.15, Moving Flat Wall < 0.05)
+    {
+        auto createFlatWallAndHudTex = [&](float shiftX) -> ComPtr<ID3D11Texture2D> {
+            std::vector<uint32_t> pixels(W * H, 0);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    float rF = 0.28f, gF = 0.32f, bF = 0.38f; // Uniform flat wall by default (bottom/right)
+                    // Upper half has moving textured pattern
+                    if (y < H / 2) {
+                        const float sx = static_cast<float>(x) - shiftX;
+                        const float sy = static_cast<float>(y);
+                        const float v1 = std::sin(sx * 0.16f) * std::cos(sy * 0.16f);
+                        const float chk = ((static_cast<int>(std::floor(sx / 20.0f)) +
+                                            static_cast<int>(std::floor(sy / 20.0f))) & 1) ? 0.22f : -0.22f;
+                        const float lum = std::clamp(0.50f + 0.22f * v1 + chk, 0.08f, 0.92f);
+                        rF = lum * 0.9f; gF = lum * 0.85f; bF = lum;
+                    }
+                    // Static HUD crosshair at center (320, 180) + corner radar frame (40..110, 30..70)
+                    const bool inRadar = (x >= 40 && x < 110 && y >= 30 && y < 70);
+                    const bool isRadarBorder = inRadar &&
+                                               (x <= 42 || x >= 107 || y <= 32 || y >= 67 ||
+                                                std::abs(static_cast<int>(x) - 75) <= 1 ||
+                                                std::abs(static_cast<int>(y) - 50) <= 1);
+                    const bool isCrosshair = ((std::abs(static_cast<int>(x) - 320) <= 10 && std::abs(static_cast<int>(y) - 180) <= 1) ||
+                                              (std::abs(static_cast<int>(y) - 180) <= 10 && std::abs(static_cast<int>(x) - 320) <= 1));
+                    if (isRadarBorder || isCrosshair) {
+                        rF = 0.96f; gF = 0.86f; bF = 0.15f;
+                    } else if (inRadar) {
+                        rF = 0.07f; gF = 0.09f; bF = 0.13f;
+                    }
+                    uint8_t r = static_cast<uint8_t>(rF * 255.0f);
+                    uint8_t g = static_cast<uint8_t>(gF * 255.0f);
+                    uint8_t b = static_cast<uint8_t>(bF * 255.0f);
+                    pixels[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+                                        (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+                }
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{ pixels.data(), W * 4u, 0 };
+            ComPtr<ID3D11Texture2D> tex;
+            dx.Device()->CreateTexture2D(&td, &init, &tex);
+            return tex;
+        };
+
+        pipeline.ClearHudMask(dx.Context());
+        const int64_t tBase3 = QpcNow();
+        for (int step = 0; step < 20; ++step) {
+            auto tex = createFlatWallAndHudTex(-20.0f * static_cast<float>(step));
+            const int64_t prevQpc = tBase3 + MsToQpc(static_cast<double>(step - 1) * 33.333);
+            const int64_t currQpc = tBase3 + MsToQpc(static_cast<double>(step) * 33.333);
+            pipeline.ProcessNewGameFrame(
+                dx.Context(), tex.Get(), (step == 0) ? 0 : 160, 0,
+                prevQpc, currQpc, 0.033f,
+                cfg, uvBounds, 0.022f, &profiler);
+        }
+
         ID3D11Texture2D* hudTex = pipeline.HudMaskTexture();
         D3D11_TEXTURE2D_DESC hd{};
         hudTex->GetDesc(&hd);
@@ -224,17 +371,20 @@ int RunSelfTest() {
             return halfToFloat(row[mx]);
         };
 
-        // Inside static HUD (75, 50) vs moving checkerboard center (320, 180)
-        float hudCenterVal = sampleMaskAt(75, 50);
-        float bgCenterVal = sampleMaskAt(320, 180);
+        // Static HUD radar border (75, 50) & crosshair (320, 180) vs moving textured (440, 90) vs moving flat wall (440, 270)
+        float hudRadarVal = sampleMaskAt(75, 50);
+        float hudCrossVal = sampleMaskAt(320, 180);
+        float movingTexVal = sampleMaskAt(440, 90);
+        float movingFlatVal = sampleMaskAt(440, 270);
         dx.Context()->Unmap(stgHud.Get(), 0);
 
-        if (hudCenterVal < 0.70f || bgCenterVal > 0.25f) {
-            AW_LOG_ERROR("FAIL: HUD Mask separation weak (hud=%.3f, bg=%.3f)", hudCenterVal, bgCenterVal);
+        if (hudRadarVal < 0.70f || hudCrossVal < 0.70f || movingTexVal >= 0.15f || movingFlatVal >= 0.05f) {
+            AW_LOG_ERROR("FAIL: Test 3/3b HUD Mask failed (radar=%.3f, cross=%.3f, movingTex=%.3f, flatWall=%.3f)",
+                         hudRadarVal, hudCrossVal, movingTexVal, movingFlatVal);
             return 1;
         }
-        AW_LOG_INFO("[PASS] Test 3: HUD Mask separation (static HUD=%.3f > 0.70, moving BG=%.3f < 0.25).",
-                    hudCenterVal, bgCenterVal);
+        AW_LOG_INFO("[PASS] Test 3 & 3b: HUD Mask (radar=%.3f, cross=%.3f > 0.70 | tex=%.3f < 0.15 | flatWall=%.3f < 0.05).",
+                    hudRadarVal, hudCrossVal, movingTexVal, movingFlatVal);
     }
 
     // Test 4: Render Pass A across all 4 Edge Fill Modes + all 5 Debug View Modes + GPU Timestamp Queries
@@ -254,7 +404,8 @@ int RunSelfTest() {
         dx.Device()->CreateTexture2D(&outDesc, nullptr, &outTex);
         dx.Device()->CreateRenderTargetView(outTex.Get(), nullptr, &outRtv);
 
-        for (int ef = 0; ef < 4; ++ef) {
+        const int64_t nowQpc4 = QpcNow();
+        for (int ef = 0; ef < 5; ++ef) {
             for (int dv = 0; dv < 5; ++dv) {
                 cfg.edgeFillMode = static_cast<EdgeFillMode>(ef);
                 cfg.debugView = static_cast<DebugViewMode>(dv);
@@ -266,6 +417,7 @@ int RunSelfTest() {
                     outRtv.Get(),
                     W, H,
                     0.08f, -0.04f,
+                    0.0f, 0.0f, nowQpc4,
                     cfg,
                     uvBounds,
                     &profiler);
@@ -280,7 +432,7 @@ int RunSelfTest() {
             AW_LOG_ERROR("FAIL: GPU Timestamp Query returned %.4f ms", profiler.LatestTimings().reprojectMs);
             return 1;
         }
-        AW_LOG_INFO("[PASS] Test 4: All 4 Edge Fill Modes & 5 Debug Views rendered; GPU Reproject=%.4f ms.",
+        AW_LOG_INFO("[PASS] Test 4: All 5 Edge Fill Modes & 5 Debug Views rendered; GPU Reproject=%.4f ms.",
                     profiler.LatestTimings().reprojectMs);
     }
 
@@ -289,6 +441,10 @@ int RunSelfTest() {
         AsyncWarpConfig c1{};
         c1.warpMode = WarpMode::Planar2D;
         c1.horizontalFovDeg = 103.5f;
+        c1.samplingMode = SamplingMode::Bilinear;
+        c1.timestampSource = TimestampSource::ArrivalQpc;
+        c1.latencyCompensationMs = -2.5f;
+        c1.historyTtlMs = 310.0f;
         c1.edgeFillMode = EdgeFillMode::DitheredBlend;
         c1.hudMaskThreshold = 0.62f;
         c1.overscanEnabled = true;
@@ -324,6 +480,355 @@ int RunSelfTest() {
             return 1;
         }
         AW_LOG_INFO("[PASS] Test 6: RawInput QPC-windowed delta queries verified.");
+    }
+
+    // Test 7: Catmull-Rom 5-Tap & Bilinear 1:1 Identity Sharpness Check at delta=(0,0)
+    {
+        std::vector<uint32_t> srcPixels(W * H, 0);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                uint8_t v = ((x + y) & 1) ? 235 : 25;
+                if (x % 16 == 0 || y % 16 == 0) v = 250;
+                srcPixels[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(v) << 16) |
+                                       (static_cast<uint32_t>(v) << 8) | static_cast<uint32_t>(v);
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{ srcPixels.data(), W * 4u, 0 };
+        ComPtr<ID3D11Texture2D> srcTex;
+        dx.Device()->CreateTexture2D(&td, &init, &srcTex);
+
+        AsyncWarpConfig idCfg{};
+        idCfg.debugView = DebugViewMode::FinalOutput;
+        idCfg.hudMaskEnabled = false;
+        idCfg.overlayCrosshairEnabled = false;
+        const int64_t tNow7 = QpcNow();
+        pipeline.ProcessNewGameFrame(dx.Context(), srcTex.Get(), 0, 0, tNow7 - MsToQpc(33.333), tNow7, 0.033f, idCfg, uvBounds, 0.022f, &profiler);
+
+        D3D11_TEXTURE2D_DESC outDesc{};
+        outDesc.Width = W; outDesc.Height = H; outDesc.MipLevels = 1; outDesc.ArraySize = 1;
+        outDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; outDesc.SampleDesc.Count = 1;
+        outDesc.Usage = D3D11_USAGE_DEFAULT; outDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> outTex;
+        ComPtr<ID3D11RenderTargetView> outRtv;
+        dx.Device()->CreateTexture2D(&outDesc, nullptr, &outTex);
+        dx.Device()->CreateRenderTargetView(outTex.Get(), nullptr, &outRtv);
+
+        D3D11_TEXTURE2D_DESC stgDesc = outDesc;
+        stgDesc.Usage = D3D11_USAGE_STAGING;
+        stgDesc.BindFlags = 0;
+        stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgTex;
+        dx.Device()->CreateTexture2D(&stgDesc, nullptr, &stgTex);
+
+        int maxErrBoth = 0;
+        for (int sm = 0; sm < 2; ++sm) {
+            idCfg.samplingMode = static_cast<SamplingMode>(sm);
+            pipeline.RenderReprojected(dx.Context(), outRtv.Get(), W, H, 0.0f, 0.0f, 0.0f, 0.0f, tNow7, idCfg, uvBounds, &profiler);
+            dx.Context()->CopyResource(stgTex.Get(), outTex.Get());
+            dx.Context()->Flush();
+
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(dx.Context()->Map(stgTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                AW_LOG_ERROR("FAIL: Test 7 map staging");
+                return 1;
+            }
+            for (uint32_t y = 2; y < H - 2; ++y) {
+                const auto* row = reinterpret_cast<const uint32_t*>(
+                    static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+                for (uint32_t x = 2; x < W - 2; ++x) {
+                    const uint32_t pOut = row[x];
+                    const uint32_t pSrc = srcPixels[y * W + x];
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const int d = std::abs(static_cast<int>((pOut >> (ch * 8)) & 0xFF) -
+                                               static_cast<int>((pSrc >> (ch * 8)) & 0xFF));
+                        maxErrBoth = (std::max)(maxErrBoth, d);
+                    }
+                }
+            }
+            dx.Context()->Unmap(stgTex.Get(), 0);
+        }
+
+        if (maxErrBoth > 1) {
+            AW_LOG_ERROR("FAIL: Test 7 1:1 identity sharpness failed (maxChannelErr=%d > 1)", maxErrBoth);
+            return 1;
+        }
+        AW_LOG_INFO("[PASS] Test 7: Catmull-Rom 5-Tap & Bilinear 1:1 identity verified (maxErr=%d/255).", maxErrBoth);
+    }
+
+    // Test 8: HUD Ghost Eradication & Solid HUD Interior Fill
+    {
+        auto createSolidRadarScene = [&](float shiftX) -> ComPtr<ID3D11Texture2D> {
+            std::vector<uint32_t> pixels(W * H, 0);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    float rF = 0.278f, gF = 0.322f, bF = 0.380f; // Flat bottom wall [71, 82, 97]
+                    if (y < 230) {
+                        const float sx = static_cast<float>(x) - shiftX;
+                        const float sy = static_cast<float>(y);
+                        const float v1 = 0.5f + 0.5f * std::sin(sx * 0.14f) * std::cos(sy * 0.14f);
+                        const float chk = ((static_cast<int>(std::floor(sx / 22.0f)) +
+                                            static_cast<int>(std::floor(sy / 22.0f))) & 1) ? 0.20f : 0.0f;
+                        const float lum = std::clamp(0.25f + 0.50f * v1 + chk, 0.10f, 0.95f);
+                        rF = lum * 0.35f;
+                        gF = lum * 0.52f;
+                        bF = std::clamp(0.55f + lum * 0.43f, 0.0f, 1.0f); // Strongly blue world (B > R + 40)
+                    }
+                    // Large solid-filled radar box (220..290, 150..194) + yellow border
+                    const bool inRadar = (x >= 220 && x < 290 && y >= 150 && y < 194);
+                    const bool isRadarBorder = inRadar && (x <= 222 || x >= 287 || y <= 152 || y >= 191);
+                    const bool isCrosshair = ((std::abs(static_cast<int>(x) - 320) <= 10 && std::abs(static_cast<int>(y) - 180) <= 1) ||
+                                              (std::abs(static_cast<int>(y) - 180) <= 10 && std::abs(static_cast<int>(x) - 320) <= 1));
+                    if (isRadarBorder || isCrosshair) {
+                        rF = 250.0f / 255.0f; gF = 220.0f / 255.0f; bF = 40.0f / 255.0f;
+                    } else if (inRadar) {
+                        rF = 18.0f / 255.0f; gF = 24.0f / 255.0f; bF = 34.0f / 255.0f;
+                    }
+                    uint8_t r = static_cast<uint8_t>(std::clamp(rF * 255.0f, 0.0f, 255.0f));
+                    uint8_t g = static_cast<uint8_t>(std::clamp(gF * 255.0f, 0.0f, 255.0f));
+                    uint8_t b = static_cast<uint8_t>(std::clamp(bF * 255.0f, 0.0f, 255.0f));
+                    pixels[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+                                        (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+                }
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{ pixels.data(), W * 4u, 0 };
+            ComPtr<ID3D11Texture2D> tex;
+            dx.Device()->CreateTexture2D(&td, &init, &tex);
+            return tex;
+        };
+
+        AsyncWarpConfig cfg8{};
+        cfg8.horizontalFovDeg = 90.0f;
+        cfg8.hudMaskEnabled = true;
+        cfg8.hudMaskThreshold = 0.45f;
+        cfg8.historyCacheEnabled = true;
+        cfg8.historyCacheHalfRes = false;
+        cfg8.historyTtlMs = 250.0f;
+        cfg8.edgeFillMode = EdgeFillMode::PullPushInpaint;
+        cfg8.debugView = DebugViewMode::FinalOutput;
+        cfg8.overlayCrosshairEnabled = false;
+
+        pipeline.ClearHudMask(dx.Context());
+        const int64_t tBase8 = QpcNow();
+        int64_t lastQpc8 = tBase8;
+        for (int step = 0; step < 15; ++step) {
+            auto tex = createSolidRadarScene(-20.0f * static_cast<float>(step));
+            const int64_t prevQpc = tBase8 + MsToQpc(static_cast<double>(step - 1) * 33.333);
+            const int64_t currQpc = tBase8 + MsToQpc(static_cast<double>(step) * 33.333);
+            lastQpc8 = currQpc;
+            pipeline.ProcessNewGameFrame(
+                dx.Context(), tex.Get(), (step == 0) ? 0 : 160, 0,
+                prevQpc, currQpc, 0.033f, cfg8, uvBounds, 0.022f, &profiler);
+        }
+
+        // Check filled solid radar interior (255, 172) and moving flat wall (440, 270)
+        ID3D11Texture2D* hudTex8 = pipeline.HudMaskTexture();
+        D3D11_TEXTURE2D_DESC hd8{};
+        hudTex8->GetDesc(&hd8);
+        hd8.Usage = D3D11_USAGE_STAGING; hd8.BindFlags = 0; hd8.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgHud8;
+        dx.Device()->CreateTexture2D(&hd8, nullptr, &stgHud8);
+        dx.Context()->CopyResource(stgHud8.Get(), hudTex8);
+        dx.Context()->Flush();
+
+        auto halfToFloat8 = [](uint16_t h) -> float {
+            uint32_t sign = (h >> 15) & 1u;
+            uint32_t exp = (h >> 10) & 0x1Fu;
+            uint32_t mant = h & 0x3FFu;
+            if (exp == 0) return 0.0f;
+            uint32_t fBits = (sign << 31) | ((exp + 112) << 23) | (mant << 13);
+            float out = 0.0f;
+            std::memcpy(&out, &fBits, sizeof(out));
+            return out;
+        };
+        D3D11_MAPPED_SUBRESOURCE mapHud8{};
+        dx.Context()->Map(stgHud8.Get(), 0, D3D11_MAP_READ, 0, &mapHud8);
+        auto sampleMask8 = [&](uint32_t fx, uint32_t fy) -> float {
+            const auto* row = reinterpret_cast<const uint16_t*>(
+                static_cast<const uint8_t*>(mapHud8.pData) + (fy / 2) * mapHud8.RowPitch);
+            return halfToFloat8(row[fx / 2]);
+        };
+        const float solidRadarCenter = sampleMask8(255, 172);
+        const float flatWall8 = sampleMask8(440, 270);
+        dx.Context()->Unmap(stgHud8.Get(), 0);
+
+        if (solidRadarCenter < 0.70f || flatWall8 >= 0.05f) {
+            AW_LOG_ERROR("FAIL: Test 8 HUD solid interior failed (center=%.3f, flatWall=%.3f)",
+                         solidRadarCenter, flatWall8);
+            return 1;
+        }
+
+        // Warp +15 px right (+0.046875 rad yaw) and verify ghost pixel (212, 172) shows blue world, NOT radar
+        D3D11_TEXTURE2D_DESC outDesc8{};
+        outDesc8.Width = W; outDesc8.Height = H; outDesc8.MipLevels = 1; outDesc8.ArraySize = 1;
+        outDesc8.Format = DXGI_FORMAT_B8G8R8A8_UNORM; outDesc8.SampleDesc.Count = 1;
+        outDesc8.Usage = D3D11_USAGE_DEFAULT; outDesc8.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> outTex8;
+        ComPtr<ID3D11RenderTargetView> outRtv8;
+        dx.Device()->CreateTexture2D(&outDesc8, nullptr, &outTex8);
+        dx.Device()->CreateRenderTargetView(outTex8.Get(), nullptr, &outRtv8);
+
+        D3D11_TEXTURE2D_DESC stgDesc8 = outDesc8;
+        stgDesc8.Usage = D3D11_USAGE_STAGING; stgDesc8.BindFlags = 0; stgDesc8.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgOut8;
+        dx.Device()->CreateTexture2D(&stgDesc8, nullptr, &stgOut8);
+
+        pipeline.RenderReprojected(
+            dx.Context(), outRtv8.Get(), W, H,
+            0.046875f, 0.0f, 0.0f, 0.0f, lastQpc8 + MsToQpc(16.0),
+            cfg8, uvBounds, &profiler);
+        dx.Context()->CopyResource(stgOut8.Get(), outTex8.Get());
+        dx.Context()->Flush();
+
+        D3D11_MAPPED_SUBRESOURCE mapOut8{};
+        dx.Context()->Map(stgOut8.Get(), 0, D3D11_MAP_READ, 0, &mapOut8);
+        const auto* ghostRow = reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(mapOut8.pData) + 172u * mapOut8.RowPitch);
+        const uint32_t ghostPx = ghostRow[212];
+        dx.Context()->Unmap(stgOut8.Get(), 0);
+
+        const int gB = static_cast<int>(ghostPx & 0xFFu);
+        const int gG = static_cast<int>((ghostPx >> 8) & 0xFFu);
+        const int gR = static_cast<int>((ghostPx >> 16) & 0xFFu);
+        if (gB <= gR + 30) {
+            AW_LOG_ERROR("FAIL: Test 8 HUD ghost detected at (212,172): RGB=(%d,%d,%d)", gR, gG, gB);
+            return 1;
+        }
+        AW_LOG_INFO("[PASS] Test 8: HUD solid interior=%.3f (>0.70), flatWall=%.3f (<0.05), ghost@(212,172) RGB=(%d,%d,%d) is true blue world.",
+                    solidRadarCenter, flatWall8, gR, gG, gB);
+    }
+
+    // Test 9: Automatic Latency Calibrator (48.5 ms & 72.0 ms injected ground truth)
+    {
+        auto runLatencyCase = [&](float trueLatMs) -> bool {
+            RawInputManager ri9;
+            const int64_t tStart = QpcNow();
+            for (int ms = -150; ms <= 950; ++ms) {
+                const double tMs = static_cast<double>(ms);
+                double vel = 6.0 * std::sin(tMs * 0.025) + 4.0 * std::cos(tMs * 0.061);
+                if (ms > 280 && ms < 420) {
+                    vel += 8.0;
+                }
+                const int32_t dx = static_cast<int32_t>(std::lround(vel));
+                ri9.InjectSyntheticPacket(tStart + MsToQpc(tMs), dx, 0);
+            }
+
+            LatencyCalibrator latCalib;
+            latCalib.Reset(8.0f);
+            constexpr float kDegPerCount = 0.022f;
+            for (int f = 1; f <= 24; ++f) {
+                const int64_t prevQpc = tStart + MsToQpc(static_cast<double>(f - 1) * 33.333);
+                const int64_t currQpc = tStart + MsToQpc(static_cast<double>(f) * 33.333);
+                const int64_t shiftQpc = MsToQpc(static_cast<double>(trueLatMs));
+                const MouseDelta gtMouse = ri9.QueryDeltaBetween(prevQpc - shiftQpc, currQpc - shiftQpc);
+                const float flowYawDeg = static_cast<float>(gtMouse.dx) * kDegPerCount;
+                latCalib.ProcessObservation(
+                    ri9, prevQpc, currQpc, flowYawDeg, 0.0f,
+                    kDegPerCount, 90.0f, W, false, true, false);
+            }
+
+            const LatencyReport& rep = latCalib.Report();
+            const float errMs = std::abs(rep.autoLatencyMs - trueLatMs);
+            if (errMs > 2.0f || rep.snapErrorRmsPx >= 1.0f) {
+                AW_LOG_ERROR("FAIL: Test 9 LatencyCalibrator true=%.1fms -> got=%.2fms (err=%.2fms, rms=%.3fpx)",
+                             trueLatMs, rep.autoLatencyMs, errMs, rep.snapErrorRmsPx);
+                return false;
+            }
+            AW_LOG_INFO("[PASS] Test 9 (%.1f ms): AutoLatency=%.2f ms (err=%.2f ms), RMS=%.3f px.",
+                        trueLatMs, rep.autoLatencyMs, errMs, rep.snapErrorRmsPx);
+            return true;
+        };
+
+        if (!runLatencyCase(48.5f) || !runLatencyCase(72.0f)) {
+            return 1;
+        }
+    }
+
+    // Test 10: 6-Frame History Ring + 5-Level Pull-Push Inpainting (Zero Black Holes & GPU < 0.25 ms)
+    {
+        AsyncWarpConfig cfg10{};
+        cfg10.horizontalFovDeg = 90.0f;
+        cfg10.hudMaskEnabled = true;
+        cfg10.hudMaskThreshold = 0.45f;
+        cfg10.historyCacheEnabled = true;
+        cfg10.historyCacheHalfRes = false;
+        cfg10.historyTtlMs = 250.0f;
+        cfg10.edgeFillMode = EdgeFillMode::PullPushInpaint;
+        cfg10.debugView = DebugViewMode::FinalOutput;
+        cfg10.overlayCrosshairEnabled = false;
+
+        D3D11_TEXTURE2D_DESC outDesc10{};
+        outDesc10.Width = W; outDesc10.Height = H; outDesc10.MipLevels = 1; outDesc10.ArraySize = 1;
+        outDesc10.Format = DXGI_FORMAT_B8G8R8A8_UNORM; outDesc10.SampleDesc.Count = 1;
+        outDesc10.Usage = D3D11_USAGE_DEFAULT; outDesc10.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> outTex10;
+        ComPtr<ID3D11RenderTargetView> outRtv10;
+        dx.Device()->CreateTexture2D(&outDesc10, nullptr, &outTex10);
+        dx.Device()->CreateRenderTargetView(outTex10.Get(), nullptr, &outRtv10);
+
+        D3D11_TEXTURE2D_DESC stgDesc10 = outDesc10;
+        stgDesc10.Usage = D3D11_USAGE_STAGING; stgDesc10.BindFlags = 0; stgDesc10.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgTex10;
+        dx.Device()->CreateTexture2D(&stgDesc10, nullptr, &stgTex10);
+
+        pipeline.ClearHudMask(dx.Context());
+        const int64_t tBase10 = QpcNow();
+        for (int step = 0; step < 12; ++step) {
+            // Pan left (shiftX > 0, dx < 0) so earlier ring slots cover future +deltaYaw look-right edges
+            auto tex = createPatternTex(20.0f * static_cast<float>(step), 0.0f, true);
+            const int64_t prevQpc = tBase10 + MsToQpc(static_cast<double>(step - 1) * 33.333);
+            const int64_t currQpc = tBase10 + MsToQpc(static_cast<double>(step) * 33.333);
+            const bool profileThisFrame = (step >= 8);
+            if (profileThisFrame) {
+                profiler.BeginFrame(dx.Context());
+            }
+            pipeline.ProcessNewGameFrame(
+                dx.Context(), tex.Get(), (step == 0) ? 0 : -160, 0,
+                prevQpc, currQpc, 0.033f, cfg10, uvBounds, 0.022f, &profiler);
+            if (profileThisFrame) {
+                pipeline.RenderReprojected(
+                    dx.Context(), outRtv10.Get(), W, H,
+                    0.20f, 0.0f, 0.0f, 0.0f, currQpc + MsToQpc(16.0),
+                    cfg10, uvBounds, &profiler);
+                profiler.EndFrame(dx.Context());
+                dx.Context()->Flush();
+                Sleep(2);
+                profiler.CollectAvailableResults(dx.Context());
+            }
+        }
+
+        dx.Context()->CopyResource(stgTex10.Get(), outTex10.Get());
+        dx.Context()->Flush();
+        D3D11_MAPPED_SUBRESOURCE map10{};
+        dx.Context()->Map(stgTex10.Get(), 0, D3D11_MAP_READ, 0, &map10);
+        uint32_t blackPixels = 0;
+        for (uint32_t y = 0; y < H; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(map10.pData) + y * map10.RowPitch);
+            for (uint32_t x = 0; x < W; ++x) {
+                const uint32_t px = row[x];
+                if ((px & 0x00FFFFFFu) == 0u) {
+                    ++blackPixels;
+                }
+            }
+        }
+        dx.Context()->Unmap(stgTex10.Get(), 0);
+
+        const GpuPassTimings& t10 = profiler.LatestTimings();
+        if (blackPixels > 0 || t10.inpaintPullPushMs <= 0.0f || t10.inpaintPullPushMs >= 0.25f) {
+            AW_LOG_ERROR("FAIL: Test 10 HistoryRing + PullPush failed (blackPx=%u, pullPushMs=%.4f)",
+                         blackPixels, t10.inpaintPullPushMs);
+            return 1;
+        }
+        AW_LOG_INFO("[PASS] Test 10: HistoryRing + PullPushInpaint zero black holes | OpticalFlow=%.4f ms, HudMask=%.4f ms, HistoryRing=%.4f ms, PullPush=%.4f ms, Reproject=%.4f ms.",
+                    t10.opticalFlowMs, t10.hudMaskMs, t10.historyCacheMs, t10.inpaintPullPushMs, t10.reprojectMs);
     }
 
     profiler.Shutdown();
@@ -714,6 +1219,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (actions.requestResetCalibration) {
             engine.ResetCalibration(cfg.degreesPerCount);
+        }
+        if (actions.requestResetLatency) {
+            engine.ResetLatencyCalibration(cfg.latencyCompensationMs);
         }
         if (actions.requestClearHudMask) {
             engine.RequestClearHudMask();

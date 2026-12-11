@@ -16,7 +16,8 @@ constexpr const wchar_t* kShaderFiles[] = {
     L"Reproject.hlsl",
     L"OpticalFlow.hlsl",
     L"HudMask.hlsl",
-    L"HistoryCache.hlsl"
+    L"HistoryRing.hlsl",
+    L"InpaintPullPush.hlsl"
 };
 
 bool CompileShaderBlob(
@@ -166,7 +167,8 @@ bool ShaderManager::CompileAll(CompiledShaders& outShaders, std::string& outErro
     auto pReproj = m_shadersDir + L"\\Reproject.hlsl";
     auto pFlow = m_shadersDir + L"\\OpticalFlow.hlsl";
     auto pHud = m_shadersDir + L"\\HudMask.hlsl";
-    auto pHist = m_shadersDir + L"\\HistoryCache.hlsl";
+    auto pRing = m_shadersDir + L"\\HistoryRing.hlsl";
+    auto pInpaint = m_shadersDir + L"\\InpaintPullPush.hlsl";
 
     Microsoft::WRL::ComPtr<ID3DBlob> blob;
 
@@ -177,10 +179,15 @@ bool ShaderManager::CompileAll(CompiledShaders& outShaders, std::string& outErro
         return false;
     }
 
-    // 2. PSReproject
+    // 2. PSReproject & PSCompositeFinal
     if (!CompileShaderBlob(pReproj, "PSReproject", "ps_5_0", blob, outError)) return false;
     if (FAILED(m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.psReproject))) {
         outError = "CreatePixelShader(PSReproject) failed";
+        return false;
+    }
+    if (!CompileShaderBlob(pReproj, "PSCompositeFinal", "ps_5_0", blob, outError)) return false;
+    if (FAILED(m_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.psCompositeFinal))) {
+        outError = "CreatePixelShader(PSCompositeFinal) failed";
         return false;
     }
 
@@ -205,17 +212,39 @@ bool ShaderManager::CompileAll(CompiledShaders& outShaders, std::string& outErro
         return false;
     }
 
-    // 6. CSDilateFeatherHudMask
+    // 6. CSHudFillH, CSHudFillV & CSDilateFeatherHudMask
+    if (!CompileShaderBlob(pHud, "CSHudFillH", "cs_5_0", blob, outError)) return false;
+    if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csHudFillH))) {
+        outError = "CreateComputeShader(CSHudFillH) failed";
+        return false;
+    }
+    if (!CompileShaderBlob(pHud, "CSHudFillV", "cs_5_0", blob, outError)) return false;
+    if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csHudFillV))) {
+        outError = "CreateComputeShader(CSHudFillV) failed";
+        return false;
+    }
     if (!CompileShaderBlob(pHud, "CSDilateFeatherHudMask", "cs_5_0", blob, outError)) return false;
     if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csDilateFeatherHudMask))) {
         outError = "CreateComputeShader(CSDilateFeatherHudMask) failed";
         return false;
     }
 
-    // 7. CSUpdateHistoryCache
-    if (!CompileShaderBlob(pHist, "CSUpdateHistoryCache", "cs_5_0", blob, outError)) return false;
-    if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csUpdateHistoryCache))) {
-        outError = "CreateComputeShader(CSUpdateHistoryCache) failed";
+    // 7. CSWriteHistorySlice (6-frame History Ring)
+    if (!CompileShaderBlob(pRing, "CSWriteHistorySlice", "cs_5_0", blob, outError)) return false;
+    if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csWriteHistorySlice))) {
+        outError = "CreateComputeShader(CSWriteHistorySlice) failed";
+        return false;
+    }
+
+    // 8. CSPullDown & CSPushUp (5-level Pull-Push Inpainting)
+    if (!CompileShaderBlob(pInpaint, "CSPullDown", "cs_5_0", blob, outError)) return false;
+    if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csPullDown))) {
+        outError = "CreateComputeShader(CSPullDown) failed";
+        return false;
+    }
+    if (!CompileShaderBlob(pInpaint, "CSPushUp", "cs_5_0", blob, outError)) return false;
+    if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csPushUp))) {
+        outError = "CreateComputeShader(CSPushUp) failed";
         return false;
     }
 

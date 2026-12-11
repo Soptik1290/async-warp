@@ -78,15 +78,24 @@ std::string ConfigStore::SerializeJson(const AsyncWarpConfig& cfg) {
     os << "  \"warpMode\": " << static_cast<int>(cfg.warpMode) << ",\n";
     os << "  \"horizontalFovDeg\": " << cfg.horizontalFovDeg << ",\n";
     os << "  \"maxWarpDeg\": " << cfg.maxWarpDeg << ",\n";
+    os << "  \"samplingMode\": " << static_cast<int>(cfg.samplingMode) << ",\n";
     os << "  \"autoCalibrateSensitivity\": " << (cfg.autoCalibrateSensitivity ? "true" : "false") << ",\n";
     os << "  \"freezeCalibration\": " << (cfg.freezeCalibration ? "true" : "false") << ",\n";
     os << "  \"degreesPerCount\": " << cfg.degreesPerCount << ",\n";
     os << "  \"invertY\": " << (cfg.invertY ? "true" : "false") << ",\n";
+    os << "  \"autoCalibrateLatency\": " << (cfg.autoCalibrateLatency ? "true" : "false") << ",\n";
+    os << "  \"freezeLatencyCalibration\": " << (cfg.freezeLatencyCalibration ? "true" : "false") << ",\n";
     os << "  \"latencyCompensationMs\": " << cfg.latencyCompensationMs << ",\n";
+    os << "  \"timestampSource\": " << static_cast<int>(cfg.timestampSource) << ",\n";
+    os << "  \"lateLatchingEnabled\": " << (cfg.lateLatchingEnabled ? "true" : "false") << ",\n";
+    os << "  \"scanoutSafetyMarginMs\": " << cfg.scanoutSafetyMarginMs << ",\n";
+    os << "  \"strafeCompEnabled\": " << (cfg.strafeCompEnabled ? "true" : "false") << ",\n";
+    os << "  \"strafeCompStrength\": " << cfg.strafeCompStrength << ",\n";
     os << "  \"edgeFillMode\": " << static_cast<int>(cfg.edgeFillMode) << ",\n";
     os << "  \"historyCacheEnabled\": " << (cfg.historyCacheEnabled ? "true" : "false") << ",\n";
     os << "  \"historyCacheHalfRes\": " << (cfg.historyCacheHalfRes ? "true" : "false") << ",\n";
     os << "  \"historyDecay\": " << cfg.historyDecay << ",\n";
+    os << "  \"historyTtlMs\": " << cfg.historyTtlMs << ",\n";
     os << "  \"hudMaskEnabled\": " << (cfg.hudMaskEnabled ? "true" : "false") << ",\n";
     os << "  \"hudMaskThreshold\": " << cfg.hudMaskThreshold << ",\n";
     os << "  \"overlayCrosshairEnabled\": " << (cfg.overlayCrosshairEnabled ? "true" : "false") << ",\n";
@@ -118,21 +127,34 @@ bool ConfigStore::DeserializeJson(const std::string& json, AsyncWarpConfig& outC
 
     ParseFloat(json, "horizontalFovDeg", c.horizontalFovDeg, 45.0f, 130.0f);
     ParseFloat(json, "maxWarpDeg", c.maxWarpDeg, 1.0f, 45.0f);
+    int samplingInt = static_cast<int>(c.samplingMode);
+    ParseInt(json, "samplingMode", samplingInt, 0, 1);
+    c.samplingMode = static_cast<SamplingMode>(samplingInt);
 
     ParseBool(json, "autoCalibrateSensitivity", c.autoCalibrateSensitivity);
     ParseBool(json, "freezeCalibration", c.freezeCalibration);
     ParseFloat(json, "degreesPerCount", c.degreesPerCount, 0.001f, 0.5f);
     ParseBool(json, "invertY", c.invertY);
 
-    ParseFloat(json, "latencyCompensationMs", c.latencyCompensationMs, 0.0f, 50.0f);
+    ParseBool(json, "autoCalibrateLatency", c.autoCalibrateLatency);
+    ParseBool(json, "freezeLatencyCalibration", c.freezeLatencyCalibration);
+    ParseFloat(json, "latencyCompensationMs", c.latencyCompensationMs, -20.0f, 120.0f);
+    int tsSourceInt = static_cast<int>(c.timestampSource);
+    ParseInt(json, "timestampSource", tsSourceInt, 0, 1);
+    c.timestampSource = static_cast<TimestampSource>(tsSourceInt);
+    ParseBool(json, "lateLatchingEnabled", c.lateLatchingEnabled);
+    ParseFloat(json, "scanoutSafetyMarginMs", c.scanoutSafetyMarginMs, 0.10f, 2.00f);
+    ParseBool(json, "strafeCompEnabled", c.strafeCompEnabled);
+    ParseFloat(json, "strafeCompStrength", c.strafeCompStrength, 0.0f, 1.0f);
 
     int edgeFillInt = static_cast<int>(c.edgeFillMode);
-    ParseInt(json, "edgeFillMode", edgeFillInt, 0, 3);
+    ParseInt(json, "edgeFillMode", edgeFillInt, 0, 4);
     c.edgeFillMode = static_cast<EdgeFillMode>(edgeFillInt);
 
     ParseBool(json, "historyCacheEnabled", c.historyCacheEnabled);
     ParseBool(json, "historyCacheHalfRes", c.historyCacheHalfRes);
     ParseFloat(json, "historyDecay", c.historyDecay, 0.70f, 0.999f);
+    ParseFloat(json, "historyTtlMs", c.historyTtlMs, 80.0f, 800.0f);
 
     ParseBool(json, "hudMaskEnabled", c.hudMaskEnabled);
     ParseFloat(json, "hudMaskThreshold", c.hudMaskThreshold, 0.1f, 0.95f);

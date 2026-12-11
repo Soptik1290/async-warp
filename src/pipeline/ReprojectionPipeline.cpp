@@ -1,5 +1,6 @@
 #include "pipeline/ReprojectionPipeline.h"
 #include "core/Logger.h"
+#include "core/Timer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,7 @@ static_assert(sizeof(CBOpticalFlow) == 32);
 struct alignas(16) CBHudMask {
     float uvMin[2];
     float uvMax[2];
+    float frameTexelSize[2];
     float frameDeltaYaw;
     float frameDeltaPitch;
     float tanHalfFovX;
@@ -31,25 +33,25 @@ struct alignas(16) CBHudMask {
     uint32_t maskW;
     uint32_t maskH;
     float motionActive;
-    float pad0;
+    float pad0[3];
 };
-static_assert(sizeof(CBHudMask) == 48);
+static_assert(sizeof(CBHudMask) == 64);
 
-struct alignas(16) CBHistory {
+struct alignas(16) CBHistoryRing {
     float uvMin[2];
     float uvMax[2];
-    float frameDeltaYaw;
-    float frameDeltaPitch;
-    float tanHalfFovX;
-    float tanHalfFovY;
-    uint32_t histW;
-    uint32_t histH;
-    float historyFovScale;
-    float historyDecay;
-    float hudThreshold;
+    uint32_t ringW;
+    uint32_t ringH;
+    uint32_t writeSlice;
     float hudMaskEnabled;
 };
-static_assert(sizeof(CBHistory) == 64);
+static_assert(sizeof(CBHistoryRing) == 32);
+
+struct alignas(16) CBInpaint {
+    uint32_t dstSize[2];
+    uint32_t srcSize[2];
+};
+static_assert(sizeof(CBInpaint) == 16);
 
 struct alignas(16) CBReproject {
     float uvMin[2];
@@ -77,8 +79,18 @@ struct alignas(16) CBReproject {
     uint32_t gridRows;
     uint32_t flowW;
     uint32_t flowH;
+
+    float frameSize[2];
+    int32_t samplingMode;
+    int32_t historySlotCount;
+
+    float residualStrafeUV[2];
+    int32_t pullPushPass;
+    float pad1;
+
+    float historySlots[6][4];
 };
-static_assert(sizeof(CBReproject) == 96);
+static_assert(sizeof(CBReproject) == 224);
 
 bool CreateTex2DSrvUav(
     ID3D11Device* dev,
@@ -88,7 +100,8 @@ bool CreateTex2DSrvUav(
     bool withUav,
     Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex,
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& outSrv,
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>* outUav = nullptr) {
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>* outUav = nullptr,
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView>* outRtv = nullptr) {
 
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = w;
@@ -98,12 +111,17 @@ bool CreateTex2DSrvUav(
     desc.Format = fmt;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (withUav ? D3D11_BIND_UNORDERED_ACCESS : 0);
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE |
+                     (withUav ? D3D11_BIND_UNORDERED_ACCESS : 0) |
+                     (outRtv ? D3D11_BIND_RENDER_TARGET : 0);
 
     if (FAILED(dev->CreateTexture2D(&desc, nullptr, &outTex))) return false;
     if (FAILED(dev->CreateShaderResourceView(outTex.Get(), nullptr, &outSrv))) return false;
     if (withUav && outUav) {
         if (FAILED(dev->CreateUnorderedAccessView(outTex.Get(), nullptr, outUav->GetAddressOf()))) return false;
+    }
+    if (outRtv) {
+        if (FAILED(dev->CreateRenderTargetView(outTex.Get(), nullptr, outRtv->GetAddressOf()))) return false;
     }
     return true;
 }
@@ -127,15 +145,15 @@ void UploadCB(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, const T& data) {
 }
 
 void UnbindComputeSlots(ID3D11DeviceContext* ctx) {
-    ID3D11ShaderResourceView* nullSrvs[4] = {};
+    ID3D11ShaderResourceView* nullSrvs[6] = {};
     ID3D11UnorderedAccessView* nullUavs[2] = {};
-    ctx->CSSetShaderResources(0, 4, nullSrvs);
+    ctx->CSSetShaderResources(0, 6, nullSrvs);
     ctx->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
 }
 
 void UnbindPixelSrvs(ID3D11DeviceContext* ctx) {
-    ID3D11ShaderResourceView* nullSrvs[4] = {};
-    ctx->PSSetShaderResources(0, 4, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[6] = {};
+    ctx->PSSetShaderResources(0, 6, nullSrvs);
 }
 
 } // namespace
@@ -162,9 +180,12 @@ bool ReprojectionPipeline::Initialize(ID3D11Device* device) {
 
 void ReprojectionPipeline::Shutdown() {
     ClearAllState();
+    ClearOutputState();
+
     m_cbOpticalFlow.Reset();
     m_cbHudMask.Reset();
-    m_cbHistory.Reset();
+    m_cbHistoryRing.Reset();
+    m_cbInpaint.Reset();
     m_cbReproject.Reset();
     m_linearClampSampler.Reset();
     m_rasterNoCull.Reset();
@@ -181,6 +202,7 @@ void ReprojectionPipeline::Shutdown() {
     m_flowSRV.Reset();
     m_flowUAV.Reset();
     for (auto& s : m_flowStaging) s.Reset();
+    for (auto& m : m_pendingFlowMeta) m = PendingFlowMeta{};
 
     m_shaderMgr.Shutdown();
     m_device = nullptr;
@@ -191,21 +213,28 @@ void ReprojectionPipeline::ClearAllState() {
     m_frameCurrSRV.Reset();
     m_framePrev.Reset();
     m_framePrevSRV.Reset();
+
     m_hudMaskCurr.Reset();
     m_hudMaskCurrSRV.Reset();
     m_hudMaskCurrUAV.Reset();
     m_hudMaskPrev.Reset();
     m_hudMaskPrevSRV.Reset();
     m_hudMaskPrevUAV.Reset();
+    m_hudTemp.Reset();
+    m_hudTempSRV.Reset();
+    m_hudTempUAV.Reset();
+    m_hudMaskFilled.Reset();
+    m_hudMaskFilledSRV.Reset();
+    m_hudMaskFilledUAV.Reset();
     m_hudMaskFinal.Reset();
     m_hudMaskFinalSRV.Reset();
     m_hudMaskFinalUAV.Reset();
-    m_historyCurr.Reset();
-    m_historyCurrSRV.Reset();
-    m_historyCurrUAV.Reset();
-    m_historyPrev.Reset();
-    m_historyPrevSRV.Reset();
-    m_historyPrevUAV.Reset();
+
+    m_historyRing.Reset();
+    m_historyRingSRV.Reset();
+    m_historyRingUAV.Reset();
+    for (auto& s : m_ringSlots) s = HistorySlotMeta{};
+    m_ringWriteIdx = 0;
 
     m_frameW = 0;
     m_frameH = 0;
@@ -215,13 +244,32 @@ void ReprojectionPipeline::ClearAllState() {
     m_histH = 0;
     m_hasCurrFrame = false;
     m_hasPrevFrame = false;
-    m_pendingStagingIdx = -1;
+    for (auto& m : m_pendingFlowMeta) m.active = false;
+}
+
+void ReprojectionPipeline::ClearOutputState() {
+    m_warpedScene.Reset();
+    m_warpedSceneRTV.Reset();
+    m_warpedSceneSRV.Reset();
+    for (uint32_t i = 0; i < kInpaintLevels; ++i) {
+        m_inpaintPull[i].Reset();
+        m_inpaintPullSRV[i].Reset();
+        m_inpaintPullUAV[i].Reset();
+        if (i + 1 < kInpaintLevels) {
+            m_inpaintPush[i].Reset();
+            m_inpaintPushSRV[i].Reset();
+            m_inpaintPushUAV[i].Reset();
+        }
+    }
+    m_outW = 0;
+    m_outH = 0;
 }
 
 bool ReprojectionPipeline::CreateStaticResources() {
     if (!CreateConstBuffer(m_device, sizeof(CBOpticalFlow), m_cbOpticalFlow)) return false;
     if (!CreateConstBuffer(m_device, sizeof(CBHudMask), m_cbHudMask)) return false;
-    if (!CreateConstBuffer(m_device, sizeof(CBHistory), m_cbHistory)) return false;
+    if (!CreateConstBuffer(m_device, sizeof(CBHistoryRing), m_cbHistoryRing)) return false;
+    if (!CreateConstBuffer(m_device, sizeof(CBInpaint), m_cbInpaint)) return false;
     if (!CreateConstBuffer(m_device, sizeof(CBReproject), m_cbReproject)) return false;
 
     // Luma 160x90 buffers
@@ -291,19 +339,21 @@ bool ReprojectionPipeline::EnsureFrameResources(uint32_t frameW, uint32_t frameH
     m_frameW = frameW;
     m_frameH = frameH;
 
-    // FrameCurr / FramePrev (BGRA8_UNORM matching WGC)
     if (!CreateTex2DSrvUav(m_device, m_frameW, m_frameH, DXGI_FORMAT_B8G8R8A8_UNORM, false,
                            m_frameCurr, m_frameCurrSRV)) return false;
     if (!CreateTex2DSrvUav(m_device, m_frameW, m_frameH, DXGI_FORMAT_B8G8R8A8_UNORM, false,
                            m_framePrev, m_framePrevSRV)) return false;
 
-    // HUD Persistence Masks (1/2 res R16_FLOAT)
     m_maskW = (std::max)(16u, m_frameW / 2);
     m_maskH = (std::max)(16u, m_frameH / 2);
     if (!CreateTex2DSrvUav(m_device, m_maskW, m_maskH, DXGI_FORMAT_R16_FLOAT, true,
                            m_hudMaskCurr, m_hudMaskCurrSRV, &m_hudMaskCurrUAV)) return false;
     if (!CreateTex2DSrvUav(m_device, m_maskW, m_maskH, DXGI_FORMAT_R16_FLOAT, true,
                            m_hudMaskPrev, m_hudMaskPrevSRV, &m_hudMaskPrevUAV)) return false;
+    if (!CreateTex2DSrvUav(m_device, m_maskW, m_maskH, DXGI_FORMAT_R16G16_FLOAT, true,
+                           m_hudTemp, m_hudTempSRV, &m_hudTempUAV)) return false;
+    if (!CreateTex2DSrvUav(m_device, m_maskW, m_maskH, DXGI_FORMAT_R16_FLOAT, true,
+                           m_hudMaskFilled, m_hudMaskFilledSRV, &m_hudMaskFilledUAV)) return false;
     if (!CreateTex2DSrvUav(m_device, m_maskW, m_maskH, DXGI_FORMAT_R16_FLOAT, true,
                            m_hudMaskFinal, m_hudMaskFinalSRV, &m_hudMaskFinalUAV)) return false;
 
@@ -314,27 +364,85 @@ bool ReprojectionPipeline::EnsureHistoryResources(ID3D11DeviceContext* ctx, bool
     if (!m_device || m_frameW == 0 || m_frameH == 0) return false;
     const uint32_t wantW = historyHalfRes ? (std::max)(64u, m_frameW / 2) : m_frameW;
     const uint32_t wantH = historyHalfRes ? (std::max)(64u, m_frameH / 2) : m_frameH;
-    if (m_historyCurr && m_histW == wantW && m_histH == wantH) {
+    if (m_historyRing && m_histW == wantW && m_histH == wantH) {
         return true;
     }
 
-    m_historyCurr.Reset();
-    m_historyCurrSRV.Reset();
-    m_historyCurrUAV.Reset();
-    m_historyPrev.Reset();
-    m_historyPrevSRV.Reset();
-    m_historyPrevUAV.Reset();
+    m_historyRing.Reset();
+    m_historyRingSRV.Reset();
+    m_historyRingUAV.Reset();
 
     m_historyHalfRes = historyHalfRes;
     m_histW = wantW;
     m_histH = wantH;
 
-    if (!CreateTex2DSrvUav(m_device, m_histW, m_histH, DXGI_FORMAT_R8G8B8A8_UNORM, true,
-                           m_historyCurr, m_historyCurrSRV, &m_historyCurrUAV)) return false;
-    if (!CreateTex2DSrvUav(m_device, m_histW, m_histH, DXGI_FORMAT_R8G8B8A8_UNORM, true,
-                           m_historyPrev, m_historyPrevSRV, &m_historyPrevUAV)) return false;
+    D3D11_TEXTURE2D_DESC arrDesc{};
+    arrDesc.Width = m_histW;
+    arrDesc.Height = m_histH;
+    arrDesc.MipLevels = 1;
+    arrDesc.ArraySize = kHistoryRingSize;
+    arrDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    arrDesc.SampleDesc.Count = 1;
+    arrDesc.Usage = D3D11_USAGE_DEFAULT;
+    arrDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    if (FAILED(m_device->CreateTexture2D(&arrDesc, nullptr, &m_historyRing))) return false;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    srvDesc.Texture2DArray.MipLevels = 1;
+    srvDesc.Texture2DArray.FirstArraySlice = 0;
+    srvDesc.Texture2DArray.ArraySize = kHistoryRingSize;
+    if (FAILED(m_device->CreateShaderResourceView(m_historyRing.Get(), &srvDesc, &m_historyRingSRV))) return false;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+    uavDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+    uavDesc.Texture2DArray.MipSlice = 0;
+    uavDesc.Texture2DArray.FirstArraySlice = 0;
+    uavDesc.Texture2DArray.ArraySize = kHistoryRingSize;
+    if (FAILED(m_device->CreateUnorderedAccessView(m_historyRing.Get(), &uavDesc, &m_historyRingUAV))) return false;
 
     ClearHistoryCache(ctx);
+    return true;
+}
+
+bool ReprojectionPipeline::EnsureOutputResources(uint32_t outW, uint32_t outH) {
+    if (!m_device || outW == 0 || outH == 0) return false;
+    if (m_outW == outW && m_outH == outH && m_warpedScene) {
+        return true;
+    }
+
+    ClearOutputState();
+    m_outW = outW;
+    m_outH = outH;
+
+    if (!CreateTex2DSrvUav(m_device, m_outW, m_outH, DXGI_FORMAT_R8G8B8A8_UNORM, false,
+                           m_warpedScene, m_warpedSceneSRV, nullptr, &m_warpedSceneRTV)) {
+        return false;
+    }
+
+    // 5-level Pull-Push pyramid (1/2 res down to 1/32 res)
+    uint32_t w = (std::max)(16u, m_outW / 2);
+    uint32_t h = (std::max)(16u, m_outH / 2);
+    for (uint32_t i = 0; i < kInpaintLevels; ++i) {
+        m_mipW[i] = w;
+        m_mipH[i] = h;
+        if (!CreateTex2DSrvUav(m_device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true,
+                               m_inpaintPull[i], m_inpaintPullSRV[i], &m_inpaintPullUAV[i])) {
+            ClearOutputState();
+            return false;
+        }
+        if (i + 1 < kInpaintLevels) {
+            if (!CreateTex2DSrvUav(m_device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true,
+                                   m_inpaintPush[i], m_inpaintPushSRV[i], &m_inpaintPushUAV[i])) {
+                ClearOutputState();
+                return false;
+            }
+        }
+        w = (std::max)(2u, w / 2);
+        h = (std::max)(2u, h / 2);
+    }
     return true;
 }
 
@@ -343,14 +451,17 @@ void ReprojectionPipeline::ClearHudMask(ID3D11DeviceContext* ctx) {
     const float zeros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     if (m_hudMaskCurrUAV) ctx->ClearUnorderedAccessViewFloat(m_hudMaskCurrUAV.Get(), zeros);
     if (m_hudMaskPrevUAV) ctx->ClearUnorderedAccessViewFloat(m_hudMaskPrevUAV.Get(), zeros);
+    if (m_hudTempUAV) ctx->ClearUnorderedAccessViewFloat(m_hudTempUAV.Get(), zeros);
+    if (m_hudMaskFilledUAV) ctx->ClearUnorderedAccessViewFloat(m_hudMaskFilledUAV.Get(), zeros);
     if (m_hudMaskFinalUAV) ctx->ClearUnorderedAccessViewFloat(m_hudMaskFinalUAV.Get(), zeros);
 }
 
 void ReprojectionPipeline::ClearHistoryCache(ID3D11DeviceContext* ctx) {
     if (!ctx) return;
     const float zeros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    if (m_historyCurrUAV) ctx->ClearUnorderedAccessViewFloat(m_historyCurrUAV.Get(), zeros);
-    if (m_historyPrevUAV) ctx->ClearUnorderedAccessViewFloat(m_historyPrevUAV.Get(), zeros);
+    if (m_historyRingUAV) ctx->ClearUnorderedAccessViewFloat(m_historyRingUAV.Get(), zeros);
+    for (auto& s : m_ringSlots) s = HistorySlotMeta{};
+    m_ringWriteIdx = 0;
 }
 
 void ReprojectionPipeline::ProcessNewGameFrame(
@@ -358,6 +469,9 @@ void ReprojectionPipeline::ProcessNewGameFrame(
     ID3D11Texture2D* newlyAcquiredTex,
     int32_t frameMouseDx,
     int32_t frameMouseDy,
+    int64_t prevBaseQpc,
+    int64_t currBaseQpc,
+    float frameDtSec,
     const AsyncWarpConfig& cfg,
     const OverscanUVBounds& uvBounds,
     float degPerCount,
@@ -374,6 +488,56 @@ void ReprojectionPipeline::ProcessNewGameFrame(
         return;
     }
 
+    const auto& sh = m_shaderMgr.Shaders();
+    const float aspect = static_cast<float>(m_frameW) / static_cast<float>((std::max)(1u, m_frameH));
+    const float tanHalfFovX = std::tan(0.5f * cfg.horizontalFovDeg * kDegToRad);
+    const float tanHalfFovY = tanHalfFovX / (std::max)(aspect, 0.25f);
+
+    const float radPerCount = degPerCount * kDegToRad;
+    const float frameDeltaYaw = static_cast<float>(frameMouseDx) * radPerCount;
+    const float frameDeltaPitch = (cfg.invertY ? static_cast<float>(frameMouseDy) : static_cast<float>(-frameMouseDy)) * radPerCount;
+
+    UnbindPixelSrvs(ctx);
+
+    // --- Pass D: Before overwriting FrameCurr, push outgoing FrameCurr + HudMaskFinal into 6-Frame History Ring ---
+    if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::HistoryCache);
+    if (m_hasCurrFrame && cfg.historyCacheEnabled && sh.csWriteHistorySlice) {
+        CBHistoryRing cbRing{};
+        cbRing.uvMin[0] = uvBounds.uMin;
+        cbRing.uvMin[1] = uvBounds.vMin;
+        cbRing.uvMax[0] = uvBounds.uMax;
+        cbRing.uvMax[1] = uvBounds.vMax;
+        cbRing.ringW = m_histW;
+        cbRing.ringH = m_histH;
+        cbRing.writeSlice = m_ringWriteIdx;
+        cbRing.hudMaskEnabled = cfg.hudMaskEnabled ? 1.0f : 0.0f;
+        UploadCB(ctx, m_cbHistoryRing.Get(), cbRing);
+
+        ID3D11Buffer* cbs[] = { m_cbHistoryRing.Get() };
+        ID3D11SamplerState* samps[] = { m_linearClampSampler.Get() };
+        ID3D11ShaderResourceView* srvs[] = { m_frameCurrSRV.Get(), m_hudMaskFinalSRV.Get() };
+        ID3D11UnorderedAccessView* uavs[] = { m_historyRingUAV.Get() };
+
+        ctx->CSSetShader(sh.csWriteHistorySlice.Get(), nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, cbs);
+        ctx->CSSetSamplers(0, 1, samps);
+        ctx->CSSetShaderResources(0, 2, srvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        ctx->Dispatch((m_histW + 7) / 8, (m_histH + 7) / 8, 1);
+        UnbindComputeSlots(ctx);
+
+        m_ringSlots[m_ringWriteIdx] = HistorySlotMeta{ 0.0f, 0.0f, (prevBaseQpc > 0) ? prevBaseQpc : currBaseQpc, true };
+        m_ringWriteIdx = (m_ringWriteIdx + 1) % kHistoryRingSize;
+
+        for (auto& s : m_ringSlots) {
+            if (s.valid) {
+                s.cumYawFromCurr += frameDeltaYaw;
+                s.cumPitchFromCurr += frameDeltaPitch;
+            }
+        }
+    }
+    if (profiler) profiler->EndPass(ctx, GpuProfiler::Pass::HistoryCache);
+
     // Rotate Curr -> Prev before copying new frame into Curr
     if (m_hasCurrFrame) {
         std::swap(m_frameCurr, m_framePrev);
@@ -386,32 +550,16 @@ void ReprojectionPipeline::ProcessNewGameFrame(
             std::swap(m_hudMaskCurrSRV, m_hudMaskPrevSRV);
             std::swap(m_hudMaskCurrUAV, m_hudMaskPrevUAV);
         }
-        if (cfg.historyCacheEnabled) {
-            std::swap(m_historyCurr, m_historyPrev);
-            std::swap(m_historyCurrSRV, m_historyPrevSRV);
-            std::swap(m_historyCurrUAV, m_historyPrevUAV);
-        }
         m_hasPrevFrame = true;
     }
 
     ctx->CopyResource(m_frameCurr.Get(), newlyAcquiredTex);
     m_hasCurrFrame = true;
 
-    const auto& sh = m_shaderMgr.Shaders();
     if (!sh.csDownscaleLuma || !sh.csSparseBlockMatch ||
-        !sh.csUpdateHudMask || !sh.csDilateFeatherHudMask || !sh.csUpdateHistoryCache) {
+        !sh.csUpdateHudMask || !sh.csHudFillH || !sh.csHudFillV || !sh.csDilateFeatherHudMask) {
         return;
     }
-
-    const float aspect = static_cast<float>(m_frameW) / static_cast<float>((std::max)(1u, m_frameH));
-    const float tanHalfFovX = std::tan(0.5f * cfg.horizontalFovDeg * kDegToRad);
-    const float tanHalfFovY = tanHalfFovX / (std::max)(aspect, 0.25f);
-
-    const float radPerCount = degPerCount * kDegToRad;
-    const float frameDeltaYaw = static_cast<float>(frameMouseDx) * radPerCount;
-    const float frameDeltaPitch = (cfg.invertY ? static_cast<float>(frameMouseDy) : static_cast<float>(-frameMouseDy)) * radPerCount;
-
-    UnbindPixelSrvs(ctx);
 
     // --- Pass B: Optical Flow (160x90 Downscale + 12x6 Block Match) ---
     if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::OpticalFlow);
@@ -432,7 +580,6 @@ void ReprojectionPipeline::ProcessNewGameFrame(
         ctx->CSSetConstantBuffers(0, 1, cbs);
         ctx->CSSetSamplers(0, 1, samps);
 
-        // B1: Downscale FrameCurr -> LumaCurr
         ID3D11ShaderResourceView* srvsDown[] = { m_frameCurrSRV.Get() };
         ID3D11UnorderedAccessView* uavsDown[] = { m_lumaCurrUAV.Get() };
         ctx->CSSetShader(sh.csDownscaleLuma.Get(), nullptr, 0);
@@ -441,7 +588,6 @@ void ReprojectionPipeline::ProcessNewGameFrame(
         ctx->Dispatch((kFlowW + 7) / 8, (kFlowH + 7) / 8, 1);
         UnbindComputeSlots(ctx);
 
-        // B2: Sparse Block Match (when LumaPrev is populated)
         if (m_hasPrevFrame) {
             ID3D11ShaderResourceView* srvsMatch[] = {
                 m_frameCurrSRV.Get(),
@@ -458,25 +604,28 @@ void ReprojectionPipeline::ProcessNewGameFrame(
             ctx->Dispatch(kGridCols, kGridRows, 1);
             UnbindComputeSlots(ctx);
 
-            // Copy to double-buffered staging buffer for non-blocking CPU calibration
             ctx->CopyResource(m_flowStaging[m_writeStagingIdx].Get(), m_flowBuffer.Get());
-            m_pendingStagingIdx = m_writeStagingIdx;
-            m_pendingMouseDx = frameMouseDx;
-            m_pendingMouseDy = frameMouseDy;
+            m_pendingFlowMeta[m_writeStagingIdx] = PendingFlowMeta{
+                prevBaseQpc, currBaseQpc, frameMouseDx, frameMouseDy, frameDtSec, true
+            };
+            m_readStagingIdx = m_writeStagingIdx;
             m_writeStagingIdx = (m_writeStagingIdx + 1) % 2;
         }
     }
     if (profiler) profiler->EndPass(ctx, GpuProfiler::Pass::OpticalFlow);
 
-    // --- Pass C: Temporal Persistence HUD Mask ---
+    // --- Pass C: Temporal Persistence HUD Mask + Bounded Interior Fill + 3x3 Feather ---
     if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::HudMask);
     if (m_hasPrevFrame && cfg.hudMaskEnabled) {
-        const bool movedEnough = (std::abs(frameDeltaYaw) > 0.002f || std::abs(frameDeltaPitch) > 0.002f);
+        const float rotMag = std::sqrt(frameDeltaYaw * frameDeltaYaw + frameDeltaPitch * frameDeltaPitch);
+        const bool movedEnough = (rotMag > 0.00611f); // > 0.35 deg
         CBHudMask cbHud{};
         cbHud.uvMin[0] = uvBounds.uMin;
         cbHud.uvMin[1] = uvBounds.vMin;
         cbHud.uvMax[0] = uvBounds.uMax;
         cbHud.uvMax[1] = uvBounds.vMax;
+        cbHud.frameTexelSize[0] = 1.0f / static_cast<float>((std::max)(1u, m_frameW));
+        cbHud.frameTexelSize[1] = 1.0f / static_cast<float>((std::max)(1u, m_frameH));
         cbHud.frameDeltaYaw = frameDeltaYaw;
         cbHud.frameDeltaPitch = frameDeltaPitch;
         cbHud.tanHalfFovX = tanHalfFovX;
@@ -491,103 +640,105 @@ void ReprojectionPipeline::ProcessNewGameFrame(
         ctx->CSSetConstantBuffers(0, 1, cbs);
         ctx->CSSetSamplers(0, 1, samps);
 
-        // C1: Update temporal persistence
-        ID3D11ShaderResourceView* srvsUpd[] = {
-            m_frameCurrSRV.Get(),
-            m_framePrevSRV.Get(),
-            m_hudMaskPrevSRV.Get()
-        };
-        ID3D11UnorderedAccessView* uavsUpd[] = { m_hudMaskCurrUAV.Get() };
-        ctx->CSSetShader(sh.csUpdateHudMask.Get(), nullptr, 0);
-        ctx->CSSetShaderResources(0, 3, srvsUpd);
-        ctx->CSSetUnorderedAccessViews(0, 1, uavsUpd, nullptr);
-        ctx->Dispatch((m_maskW + 7) / 8, (m_maskH + 7) / 8, 1);
-        UnbindComputeSlots(ctx);
+        const UINT gx = (m_maskW + 7) / 8;
+        const UINT gy = (m_maskH + 7) / 8;
 
-        // C2: 5x5 dilation + feathering into HudMaskFinal
-        ID3D11ShaderResourceView* srvsDil[] = {
-            nullptr,
-            nullptr,
-            m_hudMaskCurrSRV.Get()
-        };
-        ID3D11UnorderedAccessView* uavsDil[] = { m_hudMaskFinalUAV.Get() };
-        ctx->CSSetShader(sh.csDilateFeatherHudMask.Get(), nullptr, 0);
-        ctx->CSSetShaderResources(0, 3, srvsDil);
-        ctx->CSSetUnorderedAccessViews(0, 1, uavsDil, nullptr);
-        ctx->Dispatch((m_maskW + 7) / 8, (m_maskH + 7) / 8, 1);
-        UnbindComputeSlots(ctx);
+        // C1: Seed edge persistence (HudMaskPrev -> HudMaskCurr)
+        {
+            ID3D11ShaderResourceView* srvs[] = { m_frameCurrSRV.Get(), m_framePrevSRV.Get(), m_hudMaskPrevSRV.Get() };
+            ID3D11UnorderedAccessView* uavs[] = { m_hudMaskCurrUAV.Get() };
+            ctx->CSSetShader(sh.csUpdateHudMask.Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 3, srvs);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->Dispatch(gx, gy, 1);
+            UnbindComputeSlots(ctx);
+        }
+
+        // C2: Separable bounded horizontal enclosure scan (HudMaskCurr -> HudTemp)
+        {
+            ID3D11ShaderResourceView* srvs[] = { m_frameCurrSRV.Get(), m_framePrevSRV.Get(), m_hudMaskCurrSRV.Get() };
+            ID3D11UnorderedAccessView* uavs[] = { nullptr, m_hudTempUAV.Get() };
+            ctx->CSSetShader(sh.csHudFillH.Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 3, srvs);
+            ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+            ctx->Dispatch(gx, gy, 1);
+            UnbindComputeSlots(ctx);
+        }
+
+        // C3: Separable bounded vertical enclosure scan (HudTemp -> HudMaskFilled)
+        {
+            ID3D11ShaderResourceView* srvs[] = { nullptr, nullptr, nullptr, m_hudTempSRV.Get() };
+            ID3D11UnorderedAccessView* uavs[] = { m_hudMaskFilledUAV.Get() };
+            ctx->CSSetShader(sh.csHudFillV.Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 4, srvs);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->Dispatch(gx, gy, 1);
+            UnbindComputeSlots(ctx);
+        }
+
+        // C4: Tight 3x3 dilation + feathering (HudMaskFilled -> HudMaskFinal)
+        {
+            ID3D11ShaderResourceView* srvs[] = { nullptr, nullptr, m_hudMaskFilledSRV.Get() };
+            ID3D11UnorderedAccessView* uavs[] = { m_hudMaskFinalUAV.Get() };
+            ctx->CSSetShader(sh.csDilateFeatherHudMask.Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 3, srvs);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->Dispatch(gx, gy, 1);
+            UnbindComputeSlots(ctx);
+        }
     }
     if (profiler) profiler->EndPass(ctx, GpuProfiler::Pass::HudMask);
-
-    // --- Pass D: Extended-FOV Background History Cache ---
-    if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::HistoryCache);
-    if (cfg.historyCacheEnabled) {
-        CBHistory cbHist{};
-        cbHist.uvMin[0] = uvBounds.uMin;
-        cbHist.uvMin[1] = uvBounds.vMin;
-        cbHist.uvMax[0] = uvBounds.uMax;
-        cbHist.uvMax[1] = uvBounds.vMax;
-        cbHist.frameDeltaYaw = frameDeltaYaw;
-        cbHist.frameDeltaPitch = frameDeltaPitch;
-        cbHist.tanHalfFovX = tanHalfFovX;
-        cbHist.tanHalfFovY = tanHalfFovY;
-        cbHist.histW = m_histW;
-        cbHist.histH = m_histH;
-        cbHist.historyFovScale = kHistoryFovScale;
-        cbHist.historyDecay = cfg.historyDecay;
-        cbHist.hudThreshold = cfg.hudMaskThreshold;
-        cbHist.hudMaskEnabled = cfg.hudMaskEnabled ? 1.0f : 0.0f;
-        UploadCB(ctx, m_cbHistory.Get(), cbHist);
-
-        ID3D11Buffer* cbs[] = { m_cbHistory.Get() };
-        ID3D11SamplerState* samps[] = { m_linearClampSampler.Get() };
-        ctx->CSSetConstantBuffers(0, 1, cbs);
-        ctx->CSSetSamplers(0, 1, samps);
-
-        ID3D11ShaderResourceView* srvsHist[] = {
-            m_frameCurrSRV.Get(),
-            m_historyPrevSRV.Get(),
-            m_hudMaskFinalSRV.Get()
-        };
-        ID3D11UnorderedAccessView* uavsHist[] = { m_historyCurrUAV.Get() };
-        ctx->CSSetShader(sh.csUpdateHistoryCache.Get(), nullptr, 0);
-        ctx->CSSetShaderResources(0, 3, srvsHist);
-        ctx->CSSetUnorderedAccessViews(0, 1, uavsHist, nullptr);
-        ctx->Dispatch((m_histW + 7) / 8, (m_histH + 7) / 8, 1);
-        UnbindComputeSlots(ctx);
-    }
-    if (profiler) profiler->EndPass(ctx, GpuProfiler::Pass::HistoryCache);
 }
 
-void ReprojectionPipeline::PollOpticalFlowCalibration(
+bool ReprojectionPipeline::PollOpticalFlowCalibration(
     ID3D11DeviceContext* ctx,
     SensitivityCalibrator& calibrator,
-    const AsyncWarpConfig& cfg) {
+    const AsyncWarpConfig& cfg,
+    CompletedFlowSample* outCompleted) {
 
-    if (!ctx || m_pendingStagingIdx < 0) return;
+    if (!ctx) return false;
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    HRESULT hr = ctx->Map(m_flowStaging[m_pendingStagingIdx].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-        return;
+    // Check oldest/pending slots cleanly
+    for (int offset = 0; offset < 2; ++offset) {
+        const int idx = (m_readStagingIdx + offset) % 2;
+        auto& meta = m_pendingFlowMeta[idx];
+        if (!meta.active) continue;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT hr = ctx->Map(m_flowStaging[idx].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+            continue;
+        }
+        if (SUCCEEDED(hr)) {
+            const auto* blocks = static_cast<const FlowBlockResult*>(mapped.pData);
+            const float aspect = static_cast<float>(m_frameW) / static_cast<float>((std::max)(1u, m_frameH));
+            calibrator.ProcessFlowSample(
+                blocks,
+                kFlowBlockCount,
+                meta.mouseDx,
+                meta.mouseDy,
+                cfg.horizontalFovDeg,
+                aspect,
+                kFlowW,
+                kFlowH,
+                !cfg.autoCalibrateSensitivity || cfg.freezeCalibration,
+                cfg.invertY);
+            ctx->Unmap(m_flowStaging[idx].Get(), 0);
+
+            if (outCompleted) {
+                outCompleted->prevBaseQpc = meta.prevBaseQpc;
+                outCompleted->currBaseQpc = meta.currBaseQpc;
+                outCompleted->mouseDx = meta.mouseDx;
+                outCompleted->mouseDy = meta.mouseDy;
+                outCompleted->frameDtSec = meta.frameDtSec;
+                outCompleted->calibration = calibrator.Report();
+            }
+            meta.active = false;
+            return true;
+        }
+        meta.active = false;
     }
-    if (SUCCEEDED(hr)) {
-        const auto* blocks = static_cast<const FlowBlockResult*>(mapped.pData);
-        const float aspect = static_cast<float>(m_frameW) / static_cast<float>((std::max)(1u, m_frameH));
-        calibrator.ProcessFlowSample(
-            blocks,
-            kFlowBlockCount,
-            m_pendingMouseDx,
-            m_pendingMouseDy,
-            cfg.horizontalFovDeg,
-            aspect,
-            kFlowW,
-            kFlowH,
-            !cfg.autoCalibrateSensitivity || cfg.freezeCalibration,
-            cfg.invertY);
-        ctx->Unmap(m_flowStaging[m_pendingStagingIdx].Get(), 0);
-        m_pendingStagingIdx = -1;
-    }
+    return false;
 }
 
 bool ReprojectionPipeline::ReadbackFlowBlocksSync(
@@ -602,7 +753,7 @@ bool ReprojectionPipeline::ReadbackFlowBlocksSync(
     }
     std::memcpy(outBlocks.data(), mapped.pData, sizeof(FlowBlockResult) * kFlowBlockCount);
     ctx->Unmap(m_flowStaging[0].Get(), 0);
-    m_pendingStagingIdx = -1;
+    for (auto& m : m_pendingFlowMeta) m.active = false;
     return true;
 }
 
@@ -613,6 +764,9 @@ void ReprojectionPipeline::RenderReprojected(
     uint32_t outH,
     float deltaYawRad,
     float deltaPitchRad,
+    float residualStrafeUvX,
+    float residualStrafeUvY,
+    int64_t nowQpc,
     const AsyncWarpConfig& cfg,
     const OverscanUVBounds& uvBounds,
     GpuProfiler* profiler) {
@@ -627,6 +781,12 @@ void ReprojectionPipeline::RenderReprojected(
 
     const auto& sh = m_shaderMgr.Shaders();
     if (!sh.vsFullscreen || !sh.psReproject) return;
+
+    const bool usePullPush = (cfg.edgeFillMode == EdgeFillMode::PullPushInpaint) &&
+                             (cfg.debugView == DebugViewMode::FinalOutput ||
+                              cfg.debugView == DebugViewMode::ABSplitScreen) &&
+                             sh.psCompositeFinal && sh.csPullDown && sh.csPushUp &&
+                             EnsureOutputResources(outW, outH);
 
     if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::Reproject);
 
@@ -659,6 +819,29 @@ void ReprojectionPipeline::RenderReprojected(
     cb.gridRows = kGridRows;
     cb.flowW = kFlowW;
     cb.flowH = kFlowH;
+    cb.frameSize[0] = static_cast<float>((std::max)(1u, m_frameW));
+    cb.frameSize[1] = static_cast<float>((std::max)(1u, m_frameH));
+    cb.samplingMode = static_cast<int32_t>(cfg.samplingMode);
+    cb.residualStrafeUV[0] = residualStrafeUvX;
+    cb.residualStrafeUV[1] = residualStrafeUvY;
+    cb.pullPushPass = usePullPush ? 1 : 0;
+
+    // Populate 6 History Ring slots ordered newest -> oldest, filtering by TTL
+    int slotOutIdx = 0;
+    for (uint32_t age = 1; age <= kHistoryRingSize; ++age) {
+        const uint32_t ringIdx = (m_ringWriteIdx + kHistoryRingSize - age) % kHistoryRingSize;
+        const auto& meta = m_ringSlots[ringIdx];
+        const double ageMs = (meta.captureQpc > 0 && nowQpc > meta.captureQpc)
+            ? QpcToMs(nowQpc - meta.captureQpc)
+            : 0.0;
+        const bool alive = meta.valid && (ageMs <= static_cast<double>(cfg.historyTtlMs));
+        cb.historySlots[slotOutIdx][0] = meta.cumYawFromCurr;
+        cb.historySlots[slotOutIdx][1] = meta.cumPitchFromCurr;
+        cb.historySlots[slotOutIdx][2] = static_cast<float>(ringIdx);
+        cb.historySlots[slotOutIdx][3] = alive ? 1.0f : 0.0f;
+        ++slotOutIdx;
+    }
+    cb.historySlotCount = slotOutIdx;
     UploadCB(ctx, m_cbReproject.Get(), cb);
 
     D3D11_VIEWPORT vp{};
@@ -667,11 +850,9 @@ void ReprojectionPipeline::RenderReprojected(
     vp.MinDepth = 0.0f;
     vp.MaxDepth = 1.0f;
 
-    ctx->OMSetRenderTargets(1, &targetRtv, nullptr);
     ctx->OMSetDepthStencilState(m_depthDisabled.Get(), 0);
     ctx->RSSetViewports(1, &vp);
     ctx->RSSetState(m_rasterNoCull.Get());
-
     ctx->IASetInputLayout(nullptr);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
@@ -680,7 +861,7 @@ void ReprojectionPipeline::RenderReprojected(
     ID3D11ShaderResourceView* srvs[] = {
         m_frameCurrSRV.Get(),
         m_hudMaskFinalSRV.Get(),
-        m_historyCurrSRV.Get(),
+        m_historyRingSRV.Get(),
         m_flowSRV.Get()
     };
 
@@ -690,10 +871,85 @@ void ReprojectionPipeline::RenderReprojected(
     ctx->PSSetSamplers(0, 1, samps);
     ctx->PSSetShaderResources(0, 4, srvs);
 
+    if (!usePullPush) {
+        ctx->OMSetRenderTargets(1, &targetRtv, nullptr);
+        ctx->Draw(3, 0);
+        UnbindPixelSrvs(ctx);
+        if (profiler) profiler->EndPass(ctx, GpuProfiler::Pass::Reproject);
+        return;
+    }
+
+    // Stage 1: Render warped background + hole validity mask into m_warpedSceneRTV
+    ID3D11RenderTargetView* warpedRtv = m_warpedSceneRTV.Get();
+    ctx->OMSetRenderTargets(1, &warpedRtv, nullptr);
     ctx->Draw(3, 0);
     UnbindPixelSrvs(ctx);
-
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
     if (profiler) profiler->EndPass(ctx, GpuProfiler::Pass::Reproject);
+
+    // Stage 2: 5-Level Pull-Push Inpainting Pyramid on holes (a == 0)
+    if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::InpaintPullPush);
+    {
+        ID3D11Buffer* cbInps[] = { m_cbInpaint.Get() };
+        ctx->CSSetConstantBuffers(0, 1, cbInps);
+        ctx->CSSetSamplers(0, 1, samps);
+
+        // Pull Down: WarpedScene -> Pull[0] -> Pull[1] -> Pull[2] -> Pull[3] -> Pull[4]
+        ctx->CSSetShader(sh.csPullDown.Get(), nullptr, 0);
+        for (uint32_t lvl = 0; lvl < kInpaintLevels; ++lvl) {
+            CBInpaint cbi{};
+            cbi.dstSize[0] = m_mipW[lvl];
+            cbi.dstSize[1] = m_mipH[lvl];
+            cbi.srcSize[0] = (lvl == 0) ? m_outW : m_mipW[lvl - 1];
+            cbi.srcSize[1] = (lvl == 0) ? m_outH : m_mipH[lvl - 1];
+            UploadCB(ctx, m_cbInpaint.Get(), cbi);
+
+            ID3D11ShaderResourceView* pullSrc[] = { (lvl == 0) ? m_warpedSceneSRV.Get() : m_inpaintPullSRV[lvl - 1].Get() };
+            ID3D11UnorderedAccessView* pullDst[] = { m_inpaintPullUAV[lvl].Get() };
+            ctx->CSSetShaderResources(0, 1, pullSrc);
+            ctx->CSSetUnorderedAccessViews(0, 1, pullDst, nullptr);
+            ctx->Dispatch((m_mipW[lvl] + 7) / 8, (m_mipH[lvl] + 7) / 8, 1);
+            UnbindComputeSlots(ctx);
+        }
+
+        // Push Up: Pull[4]+Pull[3] -> Push[3], ..., Push[1]+Pull[0] -> Push[0]
+        ctx->CSSetShader(sh.csPushUp.Get(), nullptr, 0);
+        for (int lvl = static_cast<int>(kInpaintLevels) - 2; lvl >= 0; --lvl) {
+            CBInpaint cbi{};
+            cbi.dstSize[0] = m_mipW[lvl];
+            cbi.dstSize[1] = m_mipH[lvl];
+            cbi.srcSize[0] = m_mipW[lvl + 1];
+            cbi.srcSize[1] = m_mipH[lvl + 1];
+            UploadCB(ctx, m_cbInpaint.Get(), cbi);
+
+            ID3D11ShaderResourceView* coarseSrv = (lvl == static_cast<int>(kInpaintLevels) - 2)
+                ? m_inpaintPullSRV[lvl + 1].Get()
+                : m_inpaintPushSRV[lvl + 1].Get();
+            ID3D11ShaderResourceView* pushSrc[] = { coarseSrv, m_inpaintPullSRV[lvl].Get() };
+            ID3D11UnorderedAccessView* pushDst[] = { m_inpaintPushUAV[lvl].Get() };
+            ctx->CSSetShaderResources(0, 2, pushSrc);
+            ctx->CSSetUnorderedAccessViews(0, 1, pushDst, nullptr);
+            ctx->Dispatch((m_mipW[lvl] + 7) / 8, (m_mipH[lvl] + 7) / 8, 1);
+            UnbindComputeSlots(ctx);
+        }
+    }
+    if (profiler) profiler->EndPass(ctx, GpuProfiler::Pass::InpaintPullPush);
+
+    // Stage 3: Final Composite to SwapChain Backbuffer (holes filled by Push[0], crisp HUD + A/B + crosshair)
+    ctx->OMSetRenderTargets(1, &targetRtv, nullptr);
+    ctx->PSSetShader(sh.psCompositeFinal.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* finalSrvs[] = {
+        m_frameCurrSRV.Get(),
+        m_hudMaskFinalSRV.Get(),
+        nullptr,
+        nullptr,
+        m_warpedSceneSRV.Get(),
+        m_inpaintPushSRV[0].Get()
+    };
+    ctx->PSSetShaderResources(0, 6, finalSrvs);
+    ctx->Draw(3, 0);
+    UnbindPixelSrvs(ctx);
 }
 
 } // namespace asyncwarp

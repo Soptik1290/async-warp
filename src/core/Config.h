@@ -15,7 +15,8 @@ enum class EdgeFillMode : int {
     Black = 0,
     ClampedEdge = 1,
     SoftBlurStretch = 2,
-    DitheredBlend = 3
+    DitheredBlend = 3,
+    PullPushInpaint = 4
 };
 
 enum class DebugViewMode : int {
@@ -37,11 +38,22 @@ enum class PresentMode : int {
     AllowTearing = 1
 };
 
+enum class SamplingMode : int {
+    CatmullRom5Tap = 0,
+    Bilinear = 1
+};
+
+enum class TimestampSource : int {
+    WgcSystemRelativeTime = 0,
+    ArrivalQpc = 1
+};
+
 struct AsyncWarpConfig {
     // Reprojection & camera
     WarpMode warpMode = WarpMode::Perspective3DoF;
     float horizontalFovDeg = 90.0f;
     float maxWarpDeg = 25.0f;
+    SamplingMode samplingMode = SamplingMode::CatmullRom5Tap;
 
     // Sensitivity / calibration
     bool autoCalibrateSensitivity = true;
@@ -49,14 +61,24 @@ struct AsyncWarpConfig {
     float degreesPerCount = 0.022f;
     bool invertY = false;
 
-    // Timing & latency compensation
+    // Timing, latency calibration & late latching
+    bool autoCalibrateLatency = true;
+    bool freezeLatencyCalibration = false;
     float latencyCompensationMs = 8.0f;
+    TimestampSource timestampSource = TimestampSource::WgcSystemRelativeTime;
+    bool lateLatchingEnabled = true;
+    float scanoutSafetyMarginMs = 0.45f;
 
-    // Edge fill & history panorama cache
-    EdgeFillMode edgeFillMode = EdgeFillMode::SoftBlurStretch;
+    // Strafe / parallax compensation (experimental)
+    bool strafeCompEnabled = false;
+    float strafeCompStrength = 0.35f;
+
+    // Edge fill & history ring buffer
+    EdgeFillMode edgeFillMode = EdgeFillMode::PullPushInpaint;
     bool historyCacheEnabled = true;
     bool historyCacheHalfRes = false;
     float historyDecay = 0.96f;
+    float historyTtlMs = 250.0f;
 
     // HUD persistence masking & crosshair
     bool hudMaskEnabled = true;

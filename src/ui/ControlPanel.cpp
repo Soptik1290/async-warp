@@ -189,21 +189,30 @@ void ControlPanel::Render(
         ImGui::Columns(2, "telCols", false);
         ImGui::Text("Captured Game FPS:  %.1f", telemetry.capturedGameFps);
         ImGui::Text("Overlay Refresh:    %.1f Hz", telemetry.overlayRefreshFps);
-        ImGui::Text("GPU Warp Pass:      %.3f ms", telemetry.gpuTimings.reprojectMs);
-        ImGui::Text("Input->Warp Lat:    %.3f ms", telemetry.estimatedInputToWarpLatencyMs);
+        ImGui::Text("GPU Warp + Inpaint: %.3f + %.3f ms",
+                    telemetry.gpuTimings.reprojectMs, telemetry.gpuTimings.inpaintPullPushMs);
+        ImGui::Text("Input->Scanout Age: %.3f ms (Latch %.2f ms)",
+                    telemetry.inputToScanoutAgeMs, telemetry.lateLatchDelayMs);
+        ImGui::Text("WGC Frame Jitter:   %.2f ms", telemetry.wgcJitterMs);
         ImGui::NextColumn();
         ImGui::Text("Mouse Delta:        (%d, %d)", telemetry.currentDeltaX, telemetry.currentDeltaY);
         ImGui::Text("Applied Warp:       (%.2f, %.2f) deg", telemetry.currentWarpYawDeg, telemetry.currentWarpPitchDeg);
-        ImGui::Text("Calib Deg/Count:    %.5f", telemetry.calibration.degreesPerCount);
-        ImGui::Text("Raw Packets:        %llu", static_cast<unsigned long long>(rawPacketCount));
+        ImGui::Text("Calib Deg/Count:    %.5f | Lat: %.2f ms",
+                    telemetry.calibration.degreesPerCount, telemetry.latency.autoLatencyMs);
+        ImGui::Text("Snap Err (Sgn/RMS): %+.2f / %.2f px",
+                    telemetry.signedSnapErrorPx, telemetry.estimatedSnapErrorPx);
+        ImGui::Text("GPU Prio: %+d | Packets: %llu",
+                    telemetry.gpuThreadPriority, static_cast<unsigned long long>(rawPacketCount));
         ImGui::Columns(1);
 
-        ImGui::TextDisabled("Analysis Passes -> Flow: %.3f ms | HUD Mask: %.3f ms | History: %.3f ms | Capture: %ux%u",
+        ImGui::TextDisabled("Flow: %.3f ms | HUD: %.3f ms | Ring: %.3f ms | Cap: %ux%u | TS: %s%s",
                             telemetry.gpuTimings.opticalFlowMs,
                             telemetry.gpuTimings.hudMaskMs,
                             telemetry.gpuTimings.historyCacheMs,
                             telemetry.captureWidth,
-                            telemetry.captureHeight);
+                            telemetry.captureHeight,
+                            telemetry.usingSystemRelativeTime ? "SysRelTime" : "ArrivalQPC",
+                            telemetry.calibration.highParallaxStrafe ? " [STRAFE GUARD]" : "");
 
         ImGui::PlotLines("Overlay FPS", telemetry.overlayFpsHistory.data(),
                          static_cast<int>(telemetry.overlayFpsHistory.size()),
@@ -246,8 +255,69 @@ void ControlPanel::Render(
         if (ImGui::SliderFloat("Max Warp Clamp (deg)", &cfg.maxWarpDeg, 2.0f, 40.0f, "%.1f")) {
             outActions.configChanged = true;
         }
-        if (ImGui::SliderFloat("Latency Comp (ms)", &cfg.latencyCompensationMs, 0.0f, 30.0f, "%.1f ms")) {
+
+        int sampInt = static_cast<int>(cfg.samplingMode);
+        const char* sampModes[] = { "Catmull-Rom 5-Tap (Sharp)", "Bilinear" };
+        if (ImGui::Combo("Sampling Filter", &sampInt, sampModes, IM_ARRAYSIZE(sampModes))) {
+            cfg.samplingMode = static_cast<SamplingMode>(sampInt);
             outActions.configChanged = true;
+        }
+
+        int tsInt = static_cast<int>(cfg.timestampSource);
+        const char* tsModes[] = { "WGC SystemRelativeTime", "Arrival QPC" };
+        if (ImGui::Combo("Timestamp Source", &tsInt, tsModes, IM_ARRAYSIZE(tsModes))) {
+            cfg.timestampSource = static_cast<TimestampSource>(tsInt);
+            outActions.configChanged = true;
+        }
+
+        if (ImGui::Checkbox("Late Latching (JIT Scanout)", &cfg.lateLatchingEnabled)) {
+            outActions.configChanged = true;
+        }
+        if (cfg.lateLatchingEnabled) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(140.0f);
+            if (ImGui::SliderFloat("Margin", &cfg.scanoutSafetyMarginMs, 0.10f, 2.00f, "%.2f ms")) {
+                outActions.configChanged = true;
+            }
+        }
+
+        ImGui::Separator();
+        if (ImGui::Checkbox("Auto-Calibrate Latency", &cfg.autoCalibrateLatency)) {
+            if (!cfg.autoCalibrateLatency) {
+                cfg.latencyCompensationMs = telemetry.latency.autoLatencyMs;
+            }
+            outActions.configChanged = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Freeze Latency", &cfg.freezeLatencyCalibration)) {
+            outActions.configChanged = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset Lat")) {
+            outActions.requestResetLatency = true;
+        }
+
+        float displayLat = cfg.autoCalibrateLatency ? telemetry.latency.autoLatencyMs : cfg.latencyCompensationMs;
+        ImGui::BeginDisabled(cfg.autoCalibrateLatency);
+        if (ImGui::SliderFloat("Latency Comp (ms)", &displayLat, -20.0f, 120.0f, "%.1f ms")) {
+            cfg.latencyCompensationMs = displayLat;
+            outActions.configChanged = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Latency Solver -> Auto: %.2f ms | Window: %u | Solves: %u",
+                            telemetry.latency.autoLatencyMs,
+                            telemetry.latency.sampleWindowSize,
+                            telemetry.latency.solverUpdates);
+
+        if (ImGui::Checkbox("Strafe Compensation (Exp.)", &cfg.strafeCompEnabled)) {
+            outActions.configChanged = true;
+        }
+        if (cfg.strafeCompEnabled) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(140.0f);
+            if (ImGui::SliderFloat("Strength", &cfg.strafeCompStrength, 0.0f, 1.0f, "%.2f")) {
+                outActions.configChanged = true;
+            }
         }
     }
 
@@ -266,7 +336,7 @@ void ControlPanel::Render(
 
         float displayDeg = cfg.autoCalibrateSensitivity ? telemetry.calibration.degreesPerCount : cfg.degreesPerCount;
         ImGui::BeginDisabled(cfg.autoCalibrateSensitivity);
-        if (ImGui::SliderFloat("Deg / Count", &displayDeg, 0.002f, 0.200f, "%.5f")) {
+        if (ImGui::SliderFloat("Deg / Count", &displayDeg, 0.0010f, 0.2000f, "%.4f")) {
             cfg.degreesPerCount = displayDeg;
             outActions.configChanged = true;
         }
@@ -279,32 +349,40 @@ void ControlPanel::Render(
         if (ImGui::Button("Reset Calibration")) {
             outActions.requestResetCalibration = true;
         }
-        ImGui::TextDisabled("Blocks: %u | Accepted: %u | Outliers Rejected: %u | Last Flow: (%.2f, %.2f) px",
+        ImGui::TextDisabled("Valid: %u (Inliers: %u) | Div: %.2f px | Acc: %u | Rej: %u | Flow: (%.2f, %.2f)",
                             telemetry.calibration.validBlockCount,
+                            telemetry.calibration.inlierBlockCount,
+                            telemetry.calibration.parallaxDivergencePx,
                             telemetry.calibration.acceptedSamples,
                             telemetry.calibration.rejectedOutliers,
                             telemetry.calibration.lastMeasuredDispPxX,
                             telemetry.calibration.lastMeasuredDispPxY);
     }
 
-    // Workarounds: HUD Mask, Edge Fill, History Cache, Menu Detection, Overscan
+    // Workarounds: HUD Mask, Edge Fill, History Ring, Menu Detection, Overscan
     if (ImGui::CollapsingHeader("Workarounds (HUD Mask, Edge Fill, Menu, Overscan)", ImGuiTreeNodeFlags_DefaultOpen)) {
         int edgeInt = static_cast<int>(cfg.edgeFillMode);
-        const char* edgeNames[] = { "Black (Debug)", "Clamped / Extended Edge", "Soft Blur Stretch", "Dithered Blend" };
+        const char* edgeNames[] = {
+            "Black (Debug)",
+            "Clamped / Extended Edge",
+            "Soft Blur Stretch",
+            "Dithered Blend",
+            "Pull-Push Inpaint (Reflex-Style)"
+        };
         if (ImGui::Combo("Edge Fill Mode", &edgeInt, edgeNames, IM_ARRAYSIZE(edgeNames))) {
             cfg.edgeFillMode = static_cast<EdgeFillMode>(edgeInt);
             outActions.configChanged = true;
         }
 
-        if (ImGui::Checkbox("Background History Cache", &cfg.historyCacheEnabled)) {
+        if (ImGui::Checkbox("6-Frame History Ring", &cfg.historyCacheEnabled)) {
             outActions.configChanged = true;
         }
         ImGui::SameLine();
-        if (ImGui::Checkbox("1/2 Res History", &cfg.historyCacheHalfRes)) {
+        if (ImGui::Checkbox("1/2 Res Ring", &cfg.historyCacheHalfRes)) {
             outActions.configChanged = true;
         }
         if (cfg.historyCacheEnabled) {
-            if (ImGui::SliderFloat("History Decay", &cfg.historyDecay, 0.80f, 0.995f, "%.3f")) {
+            if (ImGui::SliderFloat("History TTL (ms)", &cfg.historyTtlMs, 80.0f, 800.0f, "%.0f ms")) {
                 outActions.configChanged = true;
             }
         }

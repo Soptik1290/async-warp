@@ -11,6 +11,8 @@ struct CapturedFrameInfo {
     uint32_t width = 0;
     uint32_t height = 0;
     int64_t arrivalQpc = 0;
+    int64_t systemRelativeQpc = 0;
+    bool usedSystemRelativeTime = false;
 };
 
 class WgcCapture {

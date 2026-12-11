@@ -119,9 +119,9 @@ void CSSparseBlockMatch(uint3 gid : SV_GroupID)
     float blockVar = 0.0;
     float sadZero = ComputeBlockSAD(origin, int2(0, 0), blockVar);
 
-    // Reject nearly flat / untextured blocks
+    // Reject flat / low-texture blocks
     uint idx = row * gridCols + col;
-    if (blockVar < 0.0004)
+    if (blockVar < 0.0008)
     {
         BlockFlow emptyRes;
         emptyRes.dispPx = float2(0.0, 0.0);
@@ -165,6 +165,25 @@ void CSSparseBlockMatch(uint3 gid : SV_GroupID)
         }
     }
 
+    // Second-best non-adjacent SAD match for Lowe's ratio test (rejects periodic grid aliasing)
+    float secondBestSad = 1e9;
+    for (int sy = -16; sy <= 16; sy += 2)
+    {
+        for (int sx = -24; sx <= 24; sx += 2)
+        {
+            if (max(abs(sx - bestFine.x), abs(sy - bestFine.y)) <= 4)
+                continue;
+            float s = ComputeBlockSADFast(origin, int2(sx, sy));
+            if (s < secondBestSad)
+            {
+                secondBestSad = s;
+            }
+        }
+    }
+
+    float ratio = bestFineSad / max(secondBestSad, 1e-5);
+    float ratioPass = (ratio <= 0.80) ? saturate((0.80 - ratio) / 0.35) : 0.0;
+
     // Sub-pixel 1D parabolic refinement
     float sL = ComputeBlockSADFast(origin, bestFine + int2(-1, 0));
     float sR = ComputeBlockSADFast(origin, bestFine + int2( 1, 0));
@@ -176,11 +195,11 @@ void CSSparseBlockMatch(uint3 gid : SV_GroupID)
     float denomY = 2.0 * (sU - 2.0 * bestFineSad + sD);
     float subY = (abs(denomY) > 1e-5) ? clamp((sU - sD) / denomY, -0.5, 0.5) : 0.0;
 
-    // Confidence combines absolute match quality and improvement over zero-shift
-    float matchQuality = saturate(1.0 - bestFineSad * 8.0);
+    // Confidence combines match quality, texture variance, and Lowe's uniqueness ratio
+    float matchQuality = saturate(1.0 - bestFineSad * 7.0);
     float varBoost = saturate(blockVar * 80.0);
     float moveDistinct = (length(float2(bestFine)) > 0.5) ? saturate((sadZero - bestFineSad) / (sadZero + 0.01) * 1.5) : 0.5;
-    float conf = matchQuality * varBoost * max(moveDistinct, 0.35);
+    float conf = matchQuality * varBoost * max(moveDistinct, 0.35) * ratioPass;
 
     BlockFlow res;
     res.dispPx = float2(bestFine) + float2(subX, subY);
