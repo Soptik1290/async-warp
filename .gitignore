@@ -1,0 +1,24 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# IDE & CMake user files
+.vs/
+.vscode/
+CMakeUserPresets.json
+
+# Compiled binaries & debug symbols
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.ilk
+*.idb
+*.log
+
+# Runtime config / UI state
+asyncwarp_config.json
+imgui.ini

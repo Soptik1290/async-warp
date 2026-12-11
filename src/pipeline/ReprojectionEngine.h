@@ -1,0 +1,104 @@
+#pragma once
+
+#include "capture/WgcCapture.h"
+#include "core/Config.h"
+#include "core/Timer.h"
+#include "input/MenuDetector.h"
+#include "input/RawInputManager.h"
+#include "overlay/OverlayWindow.h"
+#include "overlay/OverscanManager.h"
+#include "pipeline/Dx11Device.h"
+#include "pipeline/GpuProfiler.h"
+#include "pipeline/ReprojectionPipeline.h"
+#include "pipeline/SensitivityCalibrator.h"
+
+#include <Windows.h>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace asyncwarp {
+
+enum class EngineStatus {
+    Detached = 0,
+    Active = 1,
+    MenuPaused = 2,
+    Error = 3
+};
+
+struct TelemetrySnapshot {
+    EngineStatus status = EngineStatus::Detached;
+    std::string statusDetail;
+    std::string activeAdapterName;
+    uint32_t activeAdapterIndex = 0;
+
+    float capturedGameFps = 0.0f;
+    float overlayRefreshFps = 0.0f;
+    GpuPassTimings gpuTimings{};
+    float estimatedInputToWarpLatencyMs = 0.0f;
+
+    int32_t currentDeltaX = 0;
+    int32_t currentDeltaY = 0;
+    float currentWarpYawDeg = 0.0f;
+    float currentWarpPitchDeg = 0.0f;
+    float warpBlend = 1.0f;
+
+    CalibrationReport calibration{};
+    MenuState menuState{};
+
+    uint32_t captureWidth = 0;
+    uint32_t captureHeight = 0;
+    uint32_t shaderReloadCount = 0;
+    std::string lastShaderError;
+
+    std::array<float, 120> overlayFpsHistory{};
+    std::array<float, 120> gpuWarpMsHistory{};
+};
+
+class ReprojectionEngine {
+public:
+    explicit ReprojectionEngine(RawInputManager& rawInput);
+    ~ReprojectionEngine();
+
+    ReprojectionEngine(const ReprojectionEngine&) = delete;
+    ReprojectionEngine& operator=(const ReprojectionEngine&) = delete;
+
+    bool Attach(HWND targetHwnd, const AsyncWarpConfig& cfg);
+    void Detach();
+
+    void UpdateConfig(const AsyncWarpConfig& cfg);
+    void ResetCalibration(float degPerCount);
+    void RequestForceShaderReload();
+
+    bool IsAttached() const noexcept { return m_running.load(); }
+    HWND TargetHwnd() const noexcept { return m_targetHwnd.load(); }
+    HWND OverlayHwnd() const noexcept { return m_overlayHwnd.load(); }
+
+    TelemetrySnapshot GetTelemetry() const;
+
+private:
+    void RenderThreadMain();
+    void PaceTearingFrame(int64_t frameStartQpc, int targetFps);
+
+    RawInputManager& m_rawInput;
+
+    mutable std::mutex m_cfgMutex;
+    AsyncWarpConfig m_cfg{};
+
+    std::atomic<bool> m_running{ false };
+    std::atomic<HWND> m_targetHwnd{ nullptr };
+    std::atomic<HWND> m_overlayHwnd{ nullptr };
+    std::atomic<bool> m_resetCalibRequested{ false };
+    std::atomic<float> m_resetCalibValue{ 0.022f };
+    std::atomic<bool> m_forceReloadRequested{ false };
+
+    mutable std::mutex m_telemetryMutex;
+    TelemetrySnapshot m_telemetry{};
+
+    std::thread m_thread;
+};
+
+} // namespace asyncwarp
