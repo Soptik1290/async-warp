@@ -86,6 +86,14 @@ void ReprojectionEngine::RequestForceShaderReload() {
     m_forceReloadRequested.store(true);
 }
 
+void ReprojectionEngine::RequestClearHudMask() {
+    m_clearHudMaskRequested.store(true);
+}
+
+void ReprojectionEngine::RequestClearHistoryCache() {
+    m_clearHistoryRequested.store(true);
+}
+
 TelemetrySnapshot ReprojectionEngine::GetTelemetry() const {
     std::lock_guard<std::mutex> lock(m_telemetryMutex);
     return m_telemetry;
@@ -204,6 +212,8 @@ void ReprojectionEngine::RenderThreadMain() {
 
     RingHistory<120> fpsHist;
     RingHistory<120> gpuHist;
+    bool prevHudMaskEnabled = cfg.hudMaskEnabled;
+    bool prevHistoryCacheEnabled = cfg.historyCacheEnabled;
 
     while (m_running.load(std::memory_order_relaxed)) {
         if (!IsWindow(targetHwnd) || capture.IsTargetClosed()) {
@@ -245,6 +255,14 @@ void ReprojectionEngine::RenderThreadMain() {
         }
         if (m_forceReloadRequested.exchange(false)) {
             pipeline.ForceReloadShaders();
+        }
+        if (m_clearHudMaskRequested.exchange(false) || (cfg.hudMaskEnabled != prevHudMaskEnabled)) {
+            pipeline.ClearHudMask(dx.Context());
+            prevHudMaskEnabled = cfg.hudMaskEnabled;
+        }
+        if (m_clearHistoryRequested.exchange(false) || (cfg.historyCacheEnabled != prevHistoryCacheEnabled)) {
+            pipeline.ClearHistoryCache(dx.Context());
+            prevHistoryCacheEnabled = cfg.historyCacheEnabled;
         }
         pipeline.CheckHotReload();
 
@@ -306,8 +324,12 @@ void ReprojectionEngine::RenderThreadMain() {
             dtSec);
 
         // Read freshest accumulated Raw Input mouse delta right before warping!
+        // Re-evaluate latencyCompensationMs live every frame from lastCaptureArrivalQpc.
+        const int64_t liveEffectiveFrameQpc = (lastCaptureArrivalQpc > 0)
+            ? (lastCaptureArrivalQpc - MsToQpc(cfg.latencyCompensationMs))
+            : lastEffectiveFrameQpc;
         const int64_t preWarpQpc = QpcNow();
-        const MouseDelta freshDelta = m_rawInput.QueryDeltaSince(lastEffectiveFrameQpc);
+        const MouseDelta freshDelta = m_rawInput.QueryDeltaSince(liveEffectiveFrameQpc);
 
         const float activeDegPerCount = cfg.autoCalibrateSensitivity
             ? calibrator.Report().degreesPerCount

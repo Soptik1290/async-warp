@@ -494,6 +494,24 @@ void HandleToggleABSplitHotkey(UiAppState& ui) {
     AW_LOG_INFO("Hotkey Alt+Shift+B -> DebugView=%d", static_cast<int>(ui.cfg->debugView));
 }
 
+void HandleTogglePanelHotkey(UiAppState& ui) {
+    if (!ui.hwnd || !ui.cfg) return;
+    const bool visible = IsWindowVisible(ui.hwnd) != FALSE && !IsIconic(ui.hwnd);
+    if (visible && GetForegroundWindow() == ui.hwnd) {
+        ShowWindow(ui.hwnd, SW_HIDE);
+        AW_LOG_INFO("Hotkey Alt+Shift+U -> Control Panel hidden");
+    } else {
+        ShowWindow(ui.hwnd, SW_RESTORE);
+        SetWindowPos(
+            ui.hwnd,
+            ui.cfg->uiAlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(ui.hwnd);
+        AW_LOG_INFO("Hotkey Alt+Shift+U -> Control Panel shown");
+    }
+}
+
 LRESULT CALLBACK UiWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
         return TRUE;
@@ -514,6 +532,8 @@ LRESULT CALLBACK UiWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 HandleToggleOverlayHotkey(*ui);
             } else if (wParam == static_cast<WPARAM>(HotkeyId::ToggleABSplit)) {
                 HandleToggleABSplitHotkey(*ui);
+            } else if (wParam == static_cast<WPARAM>(HotkeyId::TogglePanel)) {
+                HandleTogglePanelHotkey(*ui);
             }
         }
         return 0;
@@ -622,6 +642,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     RefreshWindowList(ui);
     int64_t lastRefreshQpc = QpcNow();
+    AsyncWarpConfig lastPushedCfg = cfg;
+    HWND lastObservedOverlayHwnd = nullptr;
 
     MSG msg{};
     while (!ui.exitRequested) {
@@ -663,12 +685,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (actions.requestAttach && ui.selectedTargetHwnd) {
             engine.Attach(ui.selectedTargetHwnd, cfg);
+            lastPushedCfg = cfg;
         }
         if (actions.requestDetach) {
             engine.Detach();
         }
-        if (actions.configChanged) {
+        if (actions.configChanged || !(cfg == lastPushedCfg)) {
             engine.UpdateConfig(cfg);
+            lastPushedCfg = cfg;
+        }
+        const HWND curOverlayHwnd = engine.OverlayHwnd();
+        if (curOverlayHwnd != lastObservedOverlayHwnd) {
+            lastObservedOverlayHwnd = curOverlayHwnd;
+            if (curOverlayHwnd && cfg.uiAlwaysOnTop) {
+                SetWindowPos(
+                    ui.hwnd,
+                    HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
         if (actions.alwaysOnTopChanged) {
             SetWindowPos(
@@ -679,6 +714,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (actions.requestResetCalibration) {
             engine.ResetCalibration(cfg.degreesPerCount);
+        }
+        if (actions.requestClearHudMask) {
+            engine.RequestClearHudMask();
         }
         if (actions.requestReloadShaders) {
             engine.RequestForceShaderReload();

@@ -78,7 +78,7 @@ void ControlPanel::Render(
     }
     ImGui::TextColored(badgeCol, "[%s]", badgeText);
 
-    ImGui::TextDisabled("Hotkeys: Alt+Shift+R (Attach/Detach)  |  Alt+Shift+B (Toggle A/B Split)");
+    ImGui::TextDisabled("Hotkeys: Alt+Shift+R (Attach/Detach) | Alt+Shift+B (A/B Split) | Alt+Shift+U (Panel)");
     ImGui::Separator();
 
     // Target Window Selection
@@ -254,6 +254,9 @@ void ControlPanel::Render(
     // Sensitivity Calibration
     if (ImGui::CollapsingHeader("Sensitivity Calibration (Optical Flow)", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (ImGui::Checkbox("Auto-Calibrate Sensitivity", &cfg.autoCalibrateSensitivity)) {
+            if (!cfg.autoCalibrateSensitivity) {
+                cfg.degreesPerCount = telemetry.calibration.degreesPerCount;
+            }
             outActions.configChanged = true;
         }
         ImGui::SameLine();
@@ -285,7 +288,7 @@ void ControlPanel::Render(
     }
 
     // Workarounds: HUD Mask, Edge Fill, History Cache, Menu Detection, Overscan
-    if (ImGui::CollapsingHeader("Workarounds (HUD Mask, Edge Fill, Menu, Overscan)")) {
+    if (ImGui::CollapsingHeader("Workarounds (HUD Mask, Edge Fill, Menu, Overscan)", ImGuiTreeNodeFlags_DefaultOpen)) {
         int edgeInt = static_cast<int>(cfg.edgeFillMode);
         const char* edgeNames[] = { "Black (Debug)", "Clamped / Extended Edge", "Soft Blur Stretch", "Dithered Blend" };
         if (ImGui::Combo("Edge Fill Mode", &edgeInt, edgeNames, IM_ARRAYSIZE(edgeNames))) {
@@ -309,6 +312,10 @@ void ControlPanel::Render(
         ImGui::Separator();
         if (ImGui::Checkbox("Temporal HUD Persistence Mask", &cfg.hudMaskEnabled)) {
             outActions.configChanged = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear Mask")) {
+            outActions.requestClearHudMask = true;
         }
         if (cfg.hudMaskEnabled) {
             if (ImGui::SliderFloat("HUD Mask Threshold", &cfg.hudMaskThreshold, 0.15f, 0.90f, "%.2f")) {

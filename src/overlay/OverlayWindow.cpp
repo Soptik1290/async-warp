@@ -37,8 +37,10 @@ bool OverlayWindow::Create(
     wc.lpszClassName = kOverlayClassName;
     RegisterClassExW(&wc);
 
-    // CRITICAL: Do NOT add WS_EX_LAYERED — it breaks Flip-Model Independent Flip & ALLOW_TEARING
-    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    // WS_EX_LAYERED + WS_EX_TRANSPARENT is required on Windows for cross-process click-through.
+    // Using SetLayeredWindowAttributes(..., 255, LWA_ALPHA) keeps the overlay 100% opaque while
+    // preserving Flip-Model presentation and WDA_EXCLUDEFROMCAPTURE.
+    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     const DWORD style = WS_POPUP;
 
     m_hwnd = CreateWindowExW(
@@ -60,6 +62,10 @@ bool OverlayWindow::Create(
         AW_LOG_ERROR("OverlayWindow: CreateWindowExW failed (%lu)", GetLastError());
         Destroy();
         return false;
+    }
+
+    if (!SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA)) {
+        AW_LOG_WARN("SetLayeredWindowAttributes(LWA_ALPHA, 255) failed (%lu)", GetLastError());
     }
 
     // Prevent capture feedback loop: WGC captures underlying game without seeing overlay
@@ -90,6 +96,19 @@ bool OverlayWindow::Create(
         nullptr,
         nullptr,
         &sc1);
+
+    if (FAILED(hr) && m_tearingSupported) {
+        AW_LOG_WARN("OverlayWindow: CreateSwapChainForHwnd with ALLOW_TEARING failed (0x%08X); falling back without tearing", hr);
+        m_tearingSupported = false;
+        scDesc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr = factory->CreateSwapChainForHwnd(
+            m_device.Get(),
+            m_hwnd,
+            &scDesc,
+            nullptr,
+            nullptr,
+            &sc1);
+    }
 
     if (FAILED(hr)) {
         AW_LOG_ERROR("OverlayWindow: CreateSwapChainForHwnd failed (0x%08X)", hr);
@@ -151,12 +170,12 @@ bool OverlayWindow::UpdateBounds(const RECT& targetRect) {
         m_rect = targetRect;
         SetWindowPos(
             m_hwnd,
-            HWND_TOPMOST,
+            nullptr,
             targetRect.left,
             targetRect.top,
             static_cast<int>(newW),
             static_cast<int>(newH),
-            SWP_NOACTIVATE);
+            SWP_NOACTIVATE | SWP_NOZORDER);
 
         if (newW != m_width || newH != m_height) {
             return ResizeSwapChain(newW, newH);
@@ -228,6 +247,11 @@ bool OverlayWindow::Present(bool allowTearing) {
     HRESULT hr = S_OK;
     if (allowTearing && m_tearingSupported) {
         hr = m_swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+        if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET) {
+            AW_LOG_WARN("OverlayWindow: Present(ALLOW_TEARING) failed (0x%08X); falling back to VSync", hr);
+            m_tearingSupported = false;
+            hr = m_swapChain->Present(1, 0);
+        }
     } else {
         hr = m_swapChain->Present(1, 0);
     }
@@ -244,7 +268,7 @@ LRESULT CALLBACK OverlayWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     case WM_NCHITTEST:
         return HTTRANSPARENT;
     case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
+        return MA_NOACTIVATEANDEAT;
     case WM_ERASEBKGND:
         return 1;
     default:

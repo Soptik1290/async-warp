@@ -30,8 +30,12 @@ public:
     uint32_t ShaderReloadCount() const noexcept { return m_shaderMgr.ReloadCount(); }
     const std::string& LastShaderError() const noexcept { return m_shaderMgr.LastError(); }
 
-    // Ensures FrameCurr/Prev, HudMask, and HistoryCache textures match incoming frame dimensions
-    bool EnsureFrameResources(uint32_t frameW, uint32_t frameH, bool historyHalfRes);
+    // Ensures FrameCurr/Prev and HudMask textures match incoming frame dimensions
+    bool EnsureFrameResources(uint32_t frameW, uint32_t frameH);
+    bool EnsureHistoryResources(ID3D11DeviceContext* ctx, bool historyHalfRes);
+
+    void ClearHudMask(ID3D11DeviceContext* ctx);
+    void ClearHistoryCache(ID3D11DeviceContext* ctx);
 
     // Call whenever a new captured game texture arrives (copied into FrameCurr).
     // Runs OpticalFlow (Pass B), HudMask (Pass C), and HistoryCache (Pass D).

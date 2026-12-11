@@ -6,7 +6,8 @@ namespace asyncwarp {
 
 enum class HotkeyId : int {
     ToggleOverlay = 1, // Alt + Shift + R
-    ToggleABSplit = 2  // Alt + Shift + B
+    ToggleABSplit = 2, // Alt + Shift + B
+    TogglePanel   = 3  // Alt + Shift + U
 };
 
 class Hotkeys {

@@ -15,6 +15,7 @@ struct ControlPanelActions {
     bool requestDetach = false;
     bool requestRefreshWindows = false;
     bool requestResetCalibration = false;
+    bool requestClearHudMask = false;
     bool requestReloadShaders = false;
     bool requestSaveConfig = false;
     bool configChanged = false;

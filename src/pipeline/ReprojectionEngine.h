@@ -72,6 +72,8 @@ public:
     void UpdateConfig(const AsyncWarpConfig& cfg);
     void ResetCalibration(float degPerCount);
     void RequestForceShaderReload();
+    void RequestClearHudMask();
+    void RequestClearHistoryCache();
 
     bool IsAttached() const noexcept { return m_running.load(); }
     HWND TargetHwnd() const noexcept { return m_targetHwnd.load(); }
@@ -94,6 +96,8 @@ private:
     std::atomic<bool> m_resetCalibRequested{ false };
     std::atomic<float> m_resetCalibValue{ 0.022f };
     std::atomic<bool> m_forceReloadRequested{ false };
+    std::atomic<bool> m_clearHudMaskRequested{ false };
+    std::atomic<bool> m_clearHistoryRequested{ false };
 
     mutable std::mutex m_telemetryMutex;
     TelemetrySnapshot m_telemetry{};

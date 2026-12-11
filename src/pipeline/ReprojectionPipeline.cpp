@@ -281,16 +281,15 @@ bool ReprojectionPipeline::CreateStaticResources() {
     return true;
 }
 
-bool ReprojectionPipeline::EnsureFrameResources(uint32_t frameW, uint32_t frameH, bool historyHalfRes) {
+bool ReprojectionPipeline::EnsureFrameResources(uint32_t frameW, uint32_t frameH) {
     if (!m_device || frameW == 0 || frameH == 0) return false;
-    if (m_frameW == frameW && m_frameH == frameH && m_historyHalfRes == historyHalfRes) {
+    if (m_frameW == frameW && m_frameH == frameH) {
         return true;
     }
 
     ClearAllState();
     m_frameW = frameW;
     m_frameH = frameH;
-    m_historyHalfRes = historyHalfRes;
 
     // FrameCurr / FramePrev (BGRA8_UNORM matching WGC)
     if (!CreateTex2DSrvUav(m_device, m_frameW, m_frameH, DXGI_FORMAT_B8G8R8A8_UNORM, false,
@@ -308,15 +307,50 @@ bool ReprojectionPipeline::EnsureFrameResources(uint32_t frameW, uint32_t frameH
     if (!CreateTex2DSrvUav(m_device, m_maskW, m_maskH, DXGI_FORMAT_R16_FLOAT, true,
                            m_hudMaskFinal, m_hudMaskFinalSRV, &m_hudMaskFinalUAV)) return false;
 
-    // Extended-FOV Background History Cache (RGBA8_UNORM)
-    m_histW = historyHalfRes ? (std::max)(64u, m_frameW / 2) : m_frameW;
-    m_histH = historyHalfRes ? (std::max)(64u, m_frameH / 2) : m_frameH;
+    return true;
+}
+
+bool ReprojectionPipeline::EnsureHistoryResources(ID3D11DeviceContext* ctx, bool historyHalfRes) {
+    if (!m_device || m_frameW == 0 || m_frameH == 0) return false;
+    const uint32_t wantW = historyHalfRes ? (std::max)(64u, m_frameW / 2) : m_frameW;
+    const uint32_t wantH = historyHalfRes ? (std::max)(64u, m_frameH / 2) : m_frameH;
+    if (m_historyCurr && m_histW == wantW && m_histH == wantH) {
+        return true;
+    }
+
+    m_historyCurr.Reset();
+    m_historyCurrSRV.Reset();
+    m_historyCurrUAV.Reset();
+    m_historyPrev.Reset();
+    m_historyPrevSRV.Reset();
+    m_historyPrevUAV.Reset();
+
+    m_historyHalfRes = historyHalfRes;
+    m_histW = wantW;
+    m_histH = wantH;
+
     if (!CreateTex2DSrvUav(m_device, m_histW, m_histH, DXGI_FORMAT_R8G8B8A8_UNORM, true,
                            m_historyCurr, m_historyCurrSRV, &m_historyCurrUAV)) return false;
     if (!CreateTex2DSrvUav(m_device, m_histW, m_histH, DXGI_FORMAT_R8G8B8A8_UNORM, true,
                            m_historyPrev, m_historyPrevSRV, &m_historyPrevUAV)) return false;
 
+    ClearHistoryCache(ctx);
     return true;
+}
+
+void ReprojectionPipeline::ClearHudMask(ID3D11DeviceContext* ctx) {
+    if (!ctx) return;
+    const float zeros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (m_hudMaskCurrUAV) ctx->ClearUnorderedAccessViewFloat(m_hudMaskCurrUAV.Get(), zeros);
+    if (m_hudMaskPrevUAV) ctx->ClearUnorderedAccessViewFloat(m_hudMaskPrevUAV.Get(), zeros);
+    if (m_hudMaskFinalUAV) ctx->ClearUnorderedAccessViewFloat(m_hudMaskFinalUAV.Get(), zeros);
+}
+
+void ReprojectionPipeline::ClearHistoryCache(ID3D11DeviceContext* ctx) {
+    if (!ctx) return;
+    const float zeros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (m_historyCurrUAV) ctx->ClearUnorderedAccessViewFloat(m_historyCurrUAV.Get(), zeros);
+    if (m_historyPrevUAV) ctx->ClearUnorderedAccessViewFloat(m_historyPrevUAV.Get(), zeros);
 }
 
 void ReprojectionPipeline::ProcessNewGameFrame(
@@ -333,7 +367,10 @@ void ReprojectionPipeline::ProcessNewGameFrame(
 
     D3D11_TEXTURE2D_DESC texDesc{};
     newlyAcquiredTex->GetDesc(&texDesc);
-    if (!EnsureFrameResources(texDesc.Width, texDesc.Height, cfg.historyCacheHalfRes)) {
+    if (!EnsureFrameResources(texDesc.Width, texDesc.Height)) {
+        return;
+    }
+    if (!EnsureHistoryResources(ctx, cfg.historyCacheHalfRes)) {
         return;
     }
 
@@ -344,12 +381,16 @@ void ReprojectionPipeline::ProcessNewGameFrame(
         std::swap(m_lumaCurr, m_lumaPrev);
         std::swap(m_lumaCurrSRV, m_lumaPrevSRV);
         std::swap(m_lumaCurrUAV, m_lumaPrevUAV);
-        std::swap(m_hudMaskCurr, m_hudMaskPrev);
-        std::swap(m_hudMaskCurrSRV, m_hudMaskPrevSRV);
-        std::swap(m_hudMaskCurrUAV, m_hudMaskPrevUAV);
-        std::swap(m_historyCurr, m_historyPrev);
-        std::swap(m_historyCurrSRV, m_historyPrevSRV);
-        std::swap(m_historyCurrUAV, m_historyPrevUAV);
+        if (cfg.hudMaskEnabled) {
+            std::swap(m_hudMaskCurr, m_hudMaskPrev);
+            std::swap(m_hudMaskCurrSRV, m_hudMaskPrevSRV);
+            std::swap(m_hudMaskCurrUAV, m_hudMaskPrevUAV);
+        }
+        if (cfg.historyCacheEnabled) {
+            std::swap(m_historyCurr, m_historyPrev);
+            std::swap(m_historyCurrSRV, m_historyPrevSRV);
+            std::swap(m_historyCurrUAV, m_historyPrevUAV);
+        }
         m_hasPrevFrame = true;
     }
 
