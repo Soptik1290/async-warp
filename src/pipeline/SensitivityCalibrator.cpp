@@ -46,83 +46,130 @@ void SensitivityCalibrator::ProcessFlowSample(
 
     if (!blocks || blockCount == 0 || flowW == 0 || flowH == 0) return;
 
-    std::vector<float> xs;
-    std::vector<float> ys;
-    std::vector<float> upperXs;
-    std::vector<float> lowerXs;
-    xs.reserve(blockCount);
-    ys.reserve(blockCount);
-    upperXs.reserve(blockCount / 2);
-    lowerXs.reserve(blockCount / 2);
+    const float tanHalfFovX = std::tan(0.5f * horizontalFovDeg * kDegToRad);
+    const float tanHalfFovY = tanHalfFovX / (std::max)(aspectRatio, 0.25f);
+    const float fW = static_cast<float>(flowW);
+    const float fH = static_cast<float>(flowH);
+
+    constexpr size_t kGridCols = 12;
+    constexpr size_t kGridRows = 6;
+
+    struct BlockSample {
+        float dispX;
+        float dispY;
+        float yawDeg;
+        float pitchDeg;
+        bool upperHalf;
+    };
+
+    std::vector<BlockSample> valid;
+    std::vector<float> yawsAll;
+    std::vector<float> pitchesAll;
+    std::vector<float> upperYaws;
+    std::vector<float> lowerYaws;
+    valid.reserve(blockCount);
+    yawsAll.reserve(blockCount);
+    pitchesAll.reserve(blockCount);
+    upperYaws.reserve(blockCount / 2);
+    lowerYaws.reserve(blockCount / 2);
 
     const size_t halfBlocks = blockCount / 2;
     for (size_t i = 0; i < blockCount; ++i) {
         const auto& b = blocks[i];
-        if (b.confidence >= 0.40f && b.blockVar >= 0.0008f) {
-            xs.push_back(b.dispPxX);
-            ys.push_back(b.dispPxY);
-            if (i < halfBlocks) upperXs.push_back(b.dispPxX);
-            else lowerXs.push_back(b.dispPxX);
+        if (b.confidence >= 0.35f && b.blockVar >= 0.0005f) {
+            const size_t col = i % kGridCols;
+            const size_t row = (i / kGridCols) % kGridRows;
+            const float u = 0.15f + 0.70f * (static_cast<float>(col) + 0.5f) / static_cast<float>(kGridCols);
+            const float v = 0.18f + 0.64f * (static_cast<float>(row) + 0.5f) / static_cast<float>(kGridRows);
+
+            const float xPrev = (u * 2.0f - 1.0f) * tanHalfFovX;
+            const float xCurr = ((u + b.dispPxX / fW) * 2.0f - 1.0f) * tanHalfFovX;
+            const float yawDeg_i = (std::atan(xPrev) - std::atan(xCurr)) * kRadToDeg;
+
+            const float yPrev = (1.0f - v * 2.0f) * tanHalfFovY;
+            const float yCurr = (1.0f - (v + b.dispPxY / fH) * 2.0f) * tanHalfFovY;
+            const float pitchDeg_i = (std::atan(yCurr) - std::atan(yPrev)) * kRadToDeg;
+
+            const bool isUpper = (i < halfBlocks);
+            valid.push_back(BlockSample{ b.dispPxX, b.dispPxY, yawDeg_i, pitchDeg_i, isUpper });
+            yawsAll.push_back(yawDeg_i);
+            pitchesAll.push_back(pitchDeg_i);
+            if (isUpper) upperYaws.push_back(yawDeg_i);
+            else lowerYaws.push_back(yawDeg_i);
         }
     }
 
-    m_report.validBlockCount = static_cast<uint32_t>(xs.size());
-    if (xs.size() < 12) {
+    m_report.validBlockCount = static_cast<uint32_t>(valid.size());
+    if (valid.size() < 10) {
         m_report.inlierBlockCount = 0;
         m_report.highParallaxStrafe = false;
         return;
     }
 
-    std::vector<float> xsCopy = xs;
-    std::vector<float> ysCopy = ys;
-    const float rawMedX = ComputeMedian(xsCopy);
-    const float rawMedY = ComputeMedian(ysCopy);
+    std::vector<float> yawsCopy = yawsAll;
+    std::vector<float> pitchesCopy = pitchesAll;
+    const float rawMedYaw = ComputeMedian(yawsCopy);
+    const float rawMedPitch = ComputeMedian(pitchesCopy);
 
-    std::vector<float> inlierX;
-    std::vector<float> inlierY;
-    std::vector<float> absDevX;
-    inlierX.reserve(xs.size());
-    inlierY.reserve(ys.size());
-    absDevX.reserve(xs.size());
+    const float inlierTolYaw = (std::max)(0.55f, 0.14f * std::abs(rawMedYaw));
+    const float inlierTolPitch = (std::max)(0.55f, 0.14f * std::abs(rawMedPitch));
 
-    for (size_t i = 0; i < xs.size(); ++i) {
-        absDevX.push_back(std::abs(xs[i] - rawMedX));
-        if (std::abs(xs[i] - rawMedX) <= 2.0f && std::abs(ys[i] - rawMedY) <= 2.0f) {
-            inlierX.push_back(xs[i]);
-            inlierY.push_back(ys[i]);
+    std::vector<float> inlierYaw;
+    std::vector<float> inlierPitch;
+    std::vector<float> inlierDispX;
+    std::vector<float> inlierDispY;
+    std::vector<float> absDevYaw;
+    inlierYaw.reserve(valid.size());
+    inlierPitch.reserve(valid.size());
+    inlierDispX.reserve(valid.size());
+    inlierDispY.reserve(valid.size());
+    absDevYaw.reserve(valid.size());
+
+    for (const auto& s : valid) {
+        const float devY = std::abs(s.yawDeg - rawMedYaw);
+        const float devP = std::abs(s.pitchDeg - rawMedPitch);
+        absDevYaw.push_back(devY);
+        if (devY <= inlierTolYaw && devP <= inlierTolPitch) {
+            inlierYaw.push_back(s.yawDeg);
+            inlierPitch.push_back(s.pitchDeg);
+            inlierDispX.push_back(s.dispX);
+            inlierDispY.push_back(s.dispY);
         }
     }
 
-    const float madX = ComputeMedian(absDevX);
-    float bandDiff = 0.0f;
-    if (upperXs.size() >= 4 && lowerXs.size() >= 4) {
-        bandDiff = std::abs(ComputeMedian(upperXs) - ComputeMedian(lowerXs));
+    const float madYawDeg = ComputeMedian(absDevYaw);
+    float bandDiffDeg = 0.0f;
+    if (upperYaws.size() >= 4 && lowerYaws.size() >= 4) {
+        bandDiffDeg = std::abs(ComputeMedian(upperYaws) - ComputeMedian(lowerYaws));
     }
-    m_report.parallaxDivergencePx = (std::max)(madX, 0.5f * bandDiff);
-    m_report.highParallaxStrafe = (m_report.parallaxDivergencePx > 1.35f) || (inlierX.size() < 12);
+    m_report.parallaxDivergencePx = (std::max)(madYawDeg, 0.5f * bandDiffDeg);
+    m_report.highParallaxStrafe = (m_report.parallaxDivergencePx > 0.75f) || (inlierYaw.size() < 10);
 
-    m_report.inlierBlockCount = static_cast<uint32_t>(inlierX.size());
-    if (inlierX.size() < 12) {
-        m_report.lastMeasuredDispPxX = rawMedX;
-        m_report.lastMeasuredDispPxY = rawMedY;
-        ++m_report.rejectedOutliers;
+    m_report.inlierBlockCount = static_cast<uint32_t>(inlierYaw.size());
+    if (inlierYaw.size() < 10) {
+        std::vector<float> rawDx, rawDy;
+        rawDx.reserve(valid.size());
+        rawDy.reserve(valid.size());
+        for (const auto& s : valid) {
+            rawDx.push_back(s.dispX);
+            rawDy.push_back(s.dispY);
+        }
+        m_report.lastMeasuredDispPxX = ComputeMedian(rawDx);
+        m_report.lastMeasuredDispPxY = ComputeMedian(rawDy);
+        if (std::abs(mouseDx) >= 8 || std::abs(mouseDy) >= 8) {
+            ++m_report.rejectedOutliers;
+        }
         return;
     }
 
-    const float medX = ComputeMedian(inlierX);
-    const float medY = ComputeMedian(inlierY);
+    const float medYawDeg = ComputeMedian(inlierYaw);
+    const float medPitchDeg = ComputeMedian(inlierPitch);
+    const float medX = ComputeMedian(inlierDispX);
+    const float medY = ComputeMedian(inlierDispY);
     m_report.lastMeasuredDispPxX = medX;
     m_report.lastMeasuredDispPxY = medY;
-
-    const float tanHalfFovX = std::tan(0.5f * horizontalFovDeg * kDegToRad);
-    const float tanHalfFovY = tanHalfFovX / (std::max)(aspectRatio, 0.25f);
-    const float radPerPxX = (2.0f * tanHalfFovX) / static_cast<float>(flowW);
-    const float radPerPxY = (2.0f * tanHalfFovY) / static_cast<float>(flowH);
-
-    // OpticalFlow dispPx convention: LumaCurr(p + dispPx) ~= LumaPrev(p).
-    // Turning right (yaw > 0) shifts background left (medX < 0).
-    m_report.measuredYawDeg = std::atan(-medX * radPerPxX) * kRadToDeg;
-    m_report.measuredPitchDeg = std::atan(medY * radPerPxY) * kRadToDeg;
+    m_report.measuredYawDeg = medYawDeg;
+    m_report.measuredPitchDeg = medPitchDeg;
 
     if (freezeCalibration || m_report.highParallaxStrafe) {
         if (m_report.highParallaxStrafe && (std::abs(mouseDx) >= 8 || std::abs(mouseDy) >= 8)) {
@@ -144,16 +191,16 @@ void SensitivityCalibrator::ProcessFlowSample(
     float sampleDegPerCount = 0.0f;
     bool validAxis = false;
 
-    if (absDx >= absDy && absDx >= 10 && std::abs(medX) >= 0.8f) {
-        const float expectedSign = static_cast<float>(mouseDx) * (-medX);
+    if (absDx >= absDy && absDx >= 10 && std::abs(medYawDeg) >= 0.45f) {
+        const float expectedSign = static_cast<float>(mouseDx) * medYawDeg;
         if (expectedSign > 0.0f) {
-            sampleDegPerCount = std::abs(m_report.measuredYawDeg) / static_cast<float>(absDx);
+            sampleDegPerCount = std::abs(medYawDeg) / static_cast<float>(absDx);
             validAxis = true;
         }
-    } else if (absDy >= 10 && std::abs(medY) >= 0.8f) {
+    } else if (absDy >= 10 && std::abs(medPitchDeg) >= 0.45f) {
         const float signedMouseY = invertY ? static_cast<float>(mouseDy) : static_cast<float>(-mouseDy);
-        if (signedMouseY * medY > 0.0f) {
-            sampleDegPerCount = std::abs(m_report.measuredPitchDeg) / static_cast<float>(absDy);
+        if (signedMouseY * medPitchDeg > 0.0f) {
+            sampleDegPerCount = std::abs(medPitchDeg) / static_cast<float>(absDy);
             validAxis = true;
         }
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Config.h"
+#include "input/RawInputManager.h"
 #include "overlay/OverscanManager.h"
 #include "pipeline/GpuProfiler.h"
 #include "pipeline/SensitivityCalibrator.h"
@@ -19,6 +20,7 @@ struct CompletedFlowSample {
     int32_t mouseDx = 0;
     int32_t mouseDy = 0;
     float frameDtSec = 0.033f;
+    bool wasMenuPaused = false;
     CalibrationReport calibration{};
 };
 
@@ -61,14 +63,18 @@ public:
         const AsyncWarpConfig& cfg,
         const OverscanUVBounds& uvBounds,
         float degPerCount,
-        GpuProfiler* profiler);
+        GpuProfiler* profiler,
+        bool wasMenuPaused = false,
+        bool freezeHudLearning = false);
 
     // Non-blocking readback; returns true when a previously dispatched flow pass finishes.
     bool PollOpticalFlowCalibration(
         ID3D11DeviceContext* ctx,
         SensitivityCalibrator& calibrator,
         const AsyncWarpConfig& cfg,
-        CompletedFlowSample* outCompleted = nullptr);
+        CompletedFlowSample* outCompleted = nullptr,
+        const RawInputManager* rawInput = nullptr,
+        float activeLatencyMs = 8.0f);
 
     // Synchronous optical flow readback (used in --self-test)
     bool ReadbackFlowBlocksSync(
@@ -114,6 +120,7 @@ private:
         int32_t mouseDx = 0;
         int32_t mouseDy = 0;
         float frameDtSec = 0.033f;
+        bool wasMenuPaused = false;
         bool active = false;
     };
 

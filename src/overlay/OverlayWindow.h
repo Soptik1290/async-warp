@@ -31,6 +31,7 @@ public:
     bool WaitForNextFrame(uint32_t timeoutMs = 100);
 
     ID3D11RenderTargetView* GetBackBufferRTV() const noexcept { return m_rtv.Get(); }
+    ID3D11Texture2D* GetBackBufferTexture() const noexcept { return m_backBuffer.Get(); }
     bool Present(bool allowTearing);
 
     HWND GetHwnd() const noexcept { return m_hwnd; }
@@ -51,6 +52,7 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<IDXGISwapChain2> m_swapChain;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_backBuffer;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_rtv;
     HANDLE m_waitableObj = nullptr;
 };

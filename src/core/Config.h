@@ -66,7 +66,7 @@ struct AsyncWarpConfig {
     bool freezeLatencyCalibration = false;
     float latencyCompensationMs = 8.0f;
     TimestampSource timestampSource = TimestampSource::WgcSystemRelativeTime;
-    bool lateLatchingEnabled = true;
+    bool lateLatchingEnabled = false;
     float scanoutSafetyMarginMs = 0.45f;
 
     // Strafe / parallax compensation (experimental)

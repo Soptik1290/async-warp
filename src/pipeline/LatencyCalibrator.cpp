@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace asyncwarp {
 
@@ -41,13 +42,38 @@ float LatencyCalibrator::EvaluateWindowCost(
 
     if (m_window.empty()) return 0.0f;
     const int64_t offsetTicks = MsToQpc(static_cast<double>(candidateMs));
-    float totalLoss = 0.0f;
+
+    double sumMf = 0.0;
+    double sumMM = 0.0;
+    std::vector<double> mCounts;
+    mCounts.reserve(m_window.size());
+
     for (const auto& obs : m_window) {
         const MouseDelta d = rawInput.QueryDeltaBetween(
             obs.prevBaseQpc - offsetTicks,
             obs.currBaseQpc - offsetTicks);
-        const float predYawDeg = static_cast<float>(d.dx) * degPerCount;
-        totalLoss += HuberLoss(predYawDeg - obs.flowYawDeg, 0.5f);
+        const double m = static_cast<double>(d.dx);
+        mCounts.push_back(m);
+        sumMf += m * static_cast<double>(obs.flowYawDeg);
+        sumMM += m * m;
+    }
+
+    if (sumMM > 4.0 && sumMf <= 0.0) {
+        return 1e6f;
+    }
+
+    float fitScale = degPerCount;
+    if (sumMM > 4.0) {
+        fitScale = std::clamp(
+            static_cast<float>(sumMf / sumMM),
+            0.20f * degPerCount,
+            5.0f * degPerCount);
+    }
+
+    float totalLoss = 0.0f;
+    for (size_t i = 0; i < m_window.size(); ++i) {
+        const float predYawDeg = static_cast<float>(mCounts[i]) * fitScale;
+        totalLoss += HuberLoss(predYawDeg - m_window[i].flowYawDeg, 0.5f);
     }
     return totalLoss / static_cast<float>(m_window.size());
 }

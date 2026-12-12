@@ -145,6 +145,7 @@ bool OverlayWindow::Create(
 
 void OverlayWindow::Destroy() {
     m_rtv.Reset();
+    m_backBuffer.Reset();
     if (m_waitableObj) {
         CloseHandle(m_waitableObj);
         m_waitableObj = nullptr;
@@ -187,6 +188,7 @@ bool OverlayWindow::UpdateBounds(const RECT& targetRect) {
 bool OverlayWindow::ResizeSwapChain(uint32_t newW, uint32_t newH) {
     if (!m_swapChain) return false;
     m_rtv.Reset();
+    m_backBuffer.Reset();
 
     const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                        (m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
@@ -202,15 +204,16 @@ bool OverlayWindow::ResizeSwapChain(uint32_t newW, uint32_t newH) {
 }
 
 bool OverlayWindow::CreateRenderTarget() {
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
-    HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    m_backBuffer.Reset();
+    HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&m_backBuffer));
     if (FAILED(hr)) {
         AW_LOG_ERROR("OverlayWindow: GetBuffer(0) failed (0x%08X)", hr);
         return false;
     }
-    hr = m_device->CreateRenderTargetView(backBuffer.Get(), nullptr, &m_rtv);
+    hr = m_device->CreateRenderTargetView(m_backBuffer.Get(), nullptr, &m_rtv);
     if (FAILED(hr)) {
         AW_LOG_ERROR("OverlayWindow: CreateRenderTargetView failed (0x%08X)", hr);
+        m_backBuffer.Reset();
         return false;
     }
     return true;

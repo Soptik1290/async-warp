@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace asyncwarp {
 
@@ -67,6 +68,19 @@ struct TelemetrySnapshot {
     std::array<float, 120> gpuWarpMsHistory{};
 };
 
+struct BenchFrameStats {
+    float overlayHzAvg = 0.0f;
+    float overlayHzP01 = 0.0f;
+    float frameTimeP99Ms = 0.0f;
+    float inputToScanoutAgeAvgMs = 0.0f;
+    float lateLatchDelayAvgMs = 0.0f;
+    float gpuWarpAvgMs = 0.0f;
+    float gpuInpaintAvgMs = 0.0f;
+    float gpuFlowAvgMs = 0.0f;
+    float blackBorderPct = 0.0f;
+    uint32_t sampleCount = 0;
+};
+
 class ReprojectionEngine {
 public:
     explicit ReprojectionEngine(RawInputManager& rawInput);
@@ -91,9 +105,14 @@ public:
 
     TelemetrySnapshot GetTelemetry() const;
 
+    void BeginBenchWindow();
+    BenchFrameStats EndBenchWindow();
+    void RequestBackbufferDump(const std::string& pngPath);
+    bool ConsumeBackbufferDumpStats(float& outBlackBorderPct);
+
 private:
     void RenderThreadMain();
-    void PaceTearingFrame(int64_t frameStartQpc, int targetFps);
+    void PaceTearingFrame(HANDLE hiResTimer, int64_t frameStartQpc, int targetFps);
 
     RawInputManager& m_rawInput;
 
@@ -113,6 +132,21 @@ private:
 
     mutable std::mutex m_telemetryMutex;
     TelemetrySnapshot m_telemetry{};
+
+    std::atomic<bool> m_benchActive{ false };
+    mutable std::mutex m_benchMutex;
+    std::vector<float> m_benchDtMs;
+    double m_benchScanoutAgeSum = 0.0;
+    double m_benchLatchDelaySum = 0.0;
+    double m_benchGpuWarpSum = 0.0;
+    double m_benchGpuInpaintSum = 0.0;
+    double m_benchGpuFlowSum = 0.0;
+    uint32_t m_benchCount = 0;
+    int64_t m_benchLastFrameQpc = 0;
+
+    std::string m_pendingDumpPath;
+    bool m_hasDumpStats = false;
+    float m_lastDumpBlackBorderPct = 0.0f;
 
     std::thread m_thread;
 };

@@ -7,6 +7,55 @@
 
 namespace asyncwarp {
 
+namespace {
+
+void ApplyQuickPreset(int presetIdx, AsyncWarpConfig& cfg) {
+    if (presetIdx == 0) {
+        // Recommended (Balanced): 357+ Hz VSync, lowest snap error, clean HUD + Pull-Push Inpaint
+        cfg.presentMode = PresentMode::VSyncMonitorRefresh;
+        cfg.lateLatchingEnabled = false;
+        cfg.timestampSource = TimestampSource::WgcSystemRelativeTime;
+        cfg.samplingMode = SamplingMode::CatmullRom5Tap;
+        cfg.warpMode = WarpMode::Perspective3DoF;
+        cfg.hudMaskEnabled = true;
+        cfg.historyCacheEnabled = true;
+        cfg.edgeFillMode = EdgeFillMode::PullPushInpaint;
+        cfg.strafeCompEnabled = false;
+        cfg.autoCalibrateSensitivity = true;
+        cfg.autoCalibrateLatency = true;
+    } else if (presetIdx == 1) {
+        // Ultra-Low Latency (Pure Warp): minimal overhead, unmasked fast warp
+        cfg.presentMode = PresentMode::AllowTearing;
+        cfg.tearingTargetFps = 360;
+        cfg.lateLatchingEnabled = false;
+        cfg.timestampSource = TimestampSource::WgcSystemRelativeTime;
+        cfg.samplingMode = SamplingMode::Bilinear;
+        cfg.warpMode = WarpMode::Perspective3DoF;
+        cfg.hudMaskEnabled = false;
+        cfg.historyCacheEnabled = false;
+        cfg.edgeFillMode = EdgeFillMode::ClampedEdge;
+        cfg.strafeCompEnabled = false;
+        cfg.autoCalibrateSensitivity = true;
+        cfg.autoCalibrateLatency = true;
+    } else if (presetIdx == 2) {
+        // Singleplayer Smooth (HUD + Inpaint + Strafe Comp)
+        cfg.presentMode = PresentMode::VSyncMonitorRefresh;
+        cfg.lateLatchingEnabled = false;
+        cfg.timestampSource = TimestampSource::WgcSystemRelativeTime;
+        cfg.samplingMode = SamplingMode::CatmullRom5Tap;
+        cfg.warpMode = WarpMode::Perspective3DoF;
+        cfg.hudMaskEnabled = true;
+        cfg.historyCacheEnabled = true;
+        cfg.edgeFillMode = EdgeFillMode::PullPushInpaint;
+        cfg.strafeCompEnabled = true;
+        cfg.strafeCompStrength = 0.35f;
+        cfg.autoCalibrateSensitivity = true;
+        cfg.autoCalibrateLatency = true;
+    }
+}
+
+} // namespace
+
 void ControlPanel::ApplyDarkTheme() {
     ImGui::StyleColorsDark();
     ImGuiStyle& s = ImGui::GetStyle();
@@ -41,6 +90,8 @@ void ControlPanel::Render(
     HWND currentTargetHwnd,
     bool isAttached,
     uint64_t rawPacketCount,
+    bool isBenchmarkRunning,
+    const std::string& benchmarkStatus,
     ControlPanelActions& outActions) {
 
     outActions = ControlPanelActions{};
@@ -77,13 +128,11 @@ void ControlPanel::Render(
         }
     }
     ImGui::TextColored(badgeCol, "[%s]", badgeText);
-
     ImGui::TextDisabled("Hotkeys: Alt+Shift+R (Attach/Detach) | Alt+Shift+B (A/B Split) | Alt+Shift+U (Panel)");
     ImGui::Separator();
 
-    // Target Window Selection
-    if (ImGui::CollapsingHeader("Target & GPU Adapter", ImGuiTreeNodeFlags_DefaultOpen)) {
-        // Keep selection synchronized with currentTargetHwnd if attached
+    // 1. Target Window & Attach/Detach
+    if (ImGui::CollapsingHeader("Target Window", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (!windows.empty()) {
             if (currentTargetHwnd) {
                 for (int i = 0; i < static_cast<int>(windows.size()); ++i) {
@@ -117,10 +166,13 @@ void ControlPanel::Render(
                 }
                 ImGui::EndCombo();
             }
+            ImGui::SetItemTooltip("Select borderless or windowed game to capture via WGC without injection.");
+
             ImGui::SameLine();
             if (ImGui::Button("Refresh", ImVec2(80.0f, 0.0f))) {
                 outActions.requestRefreshWindows = true;
             }
+            ImGui::SetItemTooltip("Rescan visible desktop windows.");
             outActions.selectedTargetHwnd = windows[m_selectedWindowIdx].hwnd;
         } else {
             ImGui::TextDisabled("No eligible windows found.");
@@ -136,13 +188,143 @@ void ControlPanel::Render(
                 outActions.requestAttach = true;
             }
             ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Start click-through reprojection overlay over the selected window.");
         } else {
             if (ImGui::Button("Detach Overlay (Alt+Shift+R)", ImVec2(-1.0f, 28.0f))) {
                 outActions.requestDetach = true;
             }
+            ImGui::SetItemTooltip("Stop capture and close the overlay window.");
         }
 
-        // GPU Adapter selector
+        if (!isBenchmarkRunning) {
+            ImGui::BeginDisabled(!isAttached || outActions.selectedTargetHwnd == nullptr);
+            if (ImGui::Button("Run Auto-Benchmark (10-Config Sweep)", ImVec2(-1.0f, 24.0f))) {
+                outActions.requestRunBenchmark = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Run automated SendInput yaw/flick/strafe sweep and export CSV + PNGs.");
+        } else {
+            if (ImGui::Button("Cancel Auto-Benchmark", ImVec2(-1.0f, 24.0f))) {
+                outActions.requestCancelBenchmark = true;
+            }
+        }
+        if (!benchmarkStatus.empty()) {
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s", benchmarkStatus.c_str());
+        }
+    }
+
+    // 2. Quick Preset
+    const char* presetNames[] = {
+        "Recommended (Balanced)",
+        "Ultra-Low Latency (Pure Warp)",
+        "Singleplayer Smooth (HUD + Inpaint)"
+    };
+    if (ImGui::Combo("Quick Preset", &m_selectedPresetIdx, presetNames, IM_ARRAYSIZE(presetNames))) {
+        ApplyQuickPreset(m_selectedPresetIdx, cfg);
+        outActions.configChanged = true;
+    }
+    ImGui::SetItemTooltip("One-click tuning profile; Recommended (Balanced) is calibrated from the live 360 Hz sweep.");
+
+    // 3. Core Settings
+    if (ImGui::CollapsingHeader("Core Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::SliderFloat("Horizontal FOV (deg)", &cfg.horizontalFovDeg, 50.0f, 125.0f, "%.1f")) {
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Match your in-game horizontal FOV so 3DoF ray reprojection and auto-calibration stay exact.");
+
+        if (ImGui::Checkbox("Auto-Calibrate Sensitivity", &cfg.autoCalibrateSensitivity)) {
+            if (!cfg.autoCalibrateSensitivity) {
+                cfg.degreesPerCount = telemetry.calibration.degreesPerCount;
+            }
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Continuously learn degrees-per-mouse-count from GPU optical flow.");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Freeze##Sens", &cfg.freezeCalibration)) {
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Lock current calibrated sensitivity against further updates.");
+        if (!cfg.autoCalibrateSensitivity) {
+            if (ImGui::SliderFloat("Deg / Count", &cfg.degreesPerCount, 0.0010f, 0.2000f, "%.4f")) {
+                outActions.configChanged = true;
+            }
+            ImGui::SetItemTooltip("Manual camera rotation angle per raw mouse count.");
+        }
+
+        if (ImGui::Checkbox("Auto-Calibrate Latency", &cfg.autoCalibrateLatency)) {
+            if (!cfg.autoCalibrateLatency) {
+                cfg.latencyCompensationMs = telemetry.latency.autoLatencyMs;
+            }
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Automatically align Raw Input timestamps with WGC frame capture latency.");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Freeze##Lat", &cfg.freezeLatencyCalibration)) {
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Lock current solved capture latency offset.");
+        if (!cfg.autoCalibrateLatency) {
+            if (ImGui::SliderFloat("Latency Comp (ms)", &cfg.latencyCompensationMs, -20.0f, 120.0f, "%.1f ms")) {
+                outActions.configChanged = true;
+            }
+            ImGui::SetItemTooltip("Manual capture-to-present latency offset in milliseconds.");
+        }
+
+        if (ImGui::Checkbox("HUD Persistence Mask", &cfg.hudMaskEnabled)) {
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Detect static UI (crosshair, radar, bars), prevent HUD ghosting, and keep HUD pinned.");
+
+        int edgeInt = static_cast<int>(cfg.edgeFillMode);
+        const char* edgeNames[] = {
+            "Black (Debug)",
+            "Clamped / Extended Edge",
+            "Soft Blur Stretch",
+            "Dithered Blend",
+            "Pull-Push Inpaint (Reflex-Style)"
+        };
+        if (ImGui::Combo("Edge Fill Mode", &edgeInt, edgeNames, IM_ARRAYSIZE(edgeNames))) {
+            cfg.edgeFillMode = static_cast<EdgeFillMode>(edgeInt);
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("How newly revealed borders and HUD-erased holes are reconstructed during fast turns.");
+    }
+
+    // 4. Compact Live Telemetry
+    if (ImGui::CollapsingHeader("Live Telemetry", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (telemetry.status == EngineStatus::Error && !telemetry.statusDetail.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Error: %s", telemetry.statusDetail.c_str());
+        }
+
+        ImGui::Columns(2, "telCols", false);
+        ImGui::Text("Game / Overlay: %.1f / %.1f Hz", telemetry.capturedGameFps, telemetry.overlayRefreshFps);
+        ImGui::Text("GPU Warp+Inpaint: %.3f + %.3f ms",
+                    telemetry.gpuTimings.reprojectMs, telemetry.gpuTimings.inpaintPullPushMs);
+        ImGui::Text("Scanout Age: %.3f ms (Latch %.2f)",
+                    telemetry.inputToScanoutAgeMs, telemetry.lateLatchDelayMs);
+        ImGui::NextColumn();
+        ImGui::Text("Calib: %.5f deg/cnt | %.2f ms",
+                    telemetry.calibration.degreesPerCount, telemetry.latency.autoLatencyMs);
+        ImGui::Text("Snap Err (Sgn/RMS): %+.2f / %.2f px",
+                    telemetry.signedSnapErrorPx, telemetry.estimatedSnapErrorPx);
+        ImGui::Text("Flow Inliers: %u/%u (Acc %u | Rej %u)%s",
+                    telemetry.calibration.inlierBlockCount,
+                    telemetry.calibration.validBlockCount,
+                    telemetry.calibration.acceptedSamples,
+                    telemetry.calibration.rejectedOutliers,
+                    telemetry.calibration.highParallaxStrafe ? " [STRAFE]" : "");
+        ImGui::Columns(1);
+
+        ImGui::PlotLines("Overlay FPS", telemetry.overlayFpsHistory.data(),
+                         static_cast<int>(telemetry.overlayFpsHistory.size()),
+                         0, nullptr, 0.0f, 400.0f, ImVec2(-1.0f, 36.0f));
+        ImGui::PlotLines("GPU Warp (ms)", telemetry.gpuWarpMsHistory.data(),
+                         static_cast<int>(telemetry.gpuWarpMsHistory.size()),
+                         0, nullptr, 0.0f, 2.0f, ImVec2(-1.0f, 36.0f));
+    }
+
+    // 5. Advanced & Diagnostics (collapsed by default)
+    if (ImGui::CollapsingHeader("Advanced & Diagnostics")) {
         if (!adapters.empty()) {
             int adapterIdx = static_cast<int>((std::min)(cfg.adapterIndex, static_cast<uint32_t>(adapters.size() - 1)));
             auto adapterLabel = [&](int idx) -> std::string {
@@ -165,6 +347,7 @@ void ControlPanel::Render(
                 }
                 ImGui::EndCombo();
             }
+            ImGui::SetItemTooltip("Select DXGI GPU adapter used to run reprojection shaders.");
         }
 
         int presentInt = static_cast<int>(cfg.presentMode);
@@ -173,57 +356,14 @@ void ControlPanel::Render(
             cfg.presentMode = static_cast<PresentMode>(presentInt);
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("VSync Flip-Discard runs smoothly at native monitor Hz; Allow Tearing caps to target FPS.");
         if (cfg.presentMode == PresentMode::AllowTearing) {
             if (ImGui::SliderInt("Tearing Target FPS", &cfg.tearingTargetFps, 120, 480)) {
                 outActions.configChanged = true;
             }
-        }
-    }
-
-    // Live Telemetry
-    if (ImGui::CollapsingHeader("Live Telemetry", ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (telemetry.status == EngineStatus::Error && !telemetry.statusDetail.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Error: %s", telemetry.statusDetail.c_str());
+            ImGui::SetItemTooltip("Software frame pacing cap when Allow Tearing is active.");
         }
 
-        ImGui::Columns(2, "telCols", false);
-        ImGui::Text("Captured Game FPS:  %.1f", telemetry.capturedGameFps);
-        ImGui::Text("Overlay Refresh:    %.1f Hz", telemetry.overlayRefreshFps);
-        ImGui::Text("GPU Warp + Inpaint: %.3f + %.3f ms",
-                    telemetry.gpuTimings.reprojectMs, telemetry.gpuTimings.inpaintPullPushMs);
-        ImGui::Text("Input->Scanout Age: %.3f ms (Latch %.2f ms)",
-                    telemetry.inputToScanoutAgeMs, telemetry.lateLatchDelayMs);
-        ImGui::Text("WGC Frame Jitter:   %.2f ms", telemetry.wgcJitterMs);
-        ImGui::NextColumn();
-        ImGui::Text("Mouse Delta:        (%d, %d)", telemetry.currentDeltaX, telemetry.currentDeltaY);
-        ImGui::Text("Applied Warp:       (%.2f, %.2f) deg", telemetry.currentWarpYawDeg, telemetry.currentWarpPitchDeg);
-        ImGui::Text("Calib Deg/Count:    %.5f | Lat: %.2f ms",
-                    telemetry.calibration.degreesPerCount, telemetry.latency.autoLatencyMs);
-        ImGui::Text("Snap Err (Sgn/RMS): %+.2f / %.2f px",
-                    telemetry.signedSnapErrorPx, telemetry.estimatedSnapErrorPx);
-        ImGui::Text("GPU Prio: %+d | Packets: %llu",
-                    telemetry.gpuThreadPriority, static_cast<unsigned long long>(rawPacketCount));
-        ImGui::Columns(1);
-
-        ImGui::TextDisabled("Flow: %.3f ms | HUD: %.3f ms | Ring: %.3f ms | Cap: %ux%u | TS: %s%s",
-                            telemetry.gpuTimings.opticalFlowMs,
-                            telemetry.gpuTimings.hudMaskMs,
-                            telemetry.gpuTimings.historyCacheMs,
-                            telemetry.captureWidth,
-                            telemetry.captureHeight,
-                            telemetry.usingSystemRelativeTime ? "SysRelTime" : "ArrivalQPC",
-                            telemetry.calibration.highParallaxStrafe ? " [STRAFE GUARD]" : "");
-
-        ImGui::PlotLines("Overlay FPS", telemetry.overlayFpsHistory.data(),
-                         static_cast<int>(telemetry.overlayFpsHistory.size()),
-                         0, nullptr, 0.0f, 400.0f, ImVec2(-1.0f, 42.0f));
-        ImGui::PlotLines("GPU Warp (ms)", telemetry.gpuWarpMsHistory.data(),
-                         static_cast<int>(telemetry.gpuWarpMsHistory.size()),
-                         0, nullptr, 0.0f, 2.0f, ImVec2(-1.0f, 42.0f));
-    }
-
-    // Debug View & Reprojection
-    if (ImGui::CollapsingHeader("Reprojection & Debug View", ImGuiTreeNodeFlags_DefaultOpen)) {
         int dbgInt = static_cast<int>(cfg.debugView);
         const char* dbgNames[] = {
             "Final Output",
@@ -236,6 +376,7 @@ void ControlPanel::Render(
             cfg.debugView = static_cast<DebugViewMode>(dbgInt);
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Switch between final output and internal pipeline debug visualizations (Alt+Shift+B).");
         if (cfg.debugView == DebugViewMode::ABSplitScreen) {
             if (ImGui::SliderFloat("A/B Split Position", &cfg.abSplitPosition, 0.05f, 0.95f, "%.2f")) {
                 outActions.configChanged = true;
@@ -248,13 +389,7 @@ void ControlPanel::Render(
             cfg.warpMode = static_cast<WarpMode>(warpInt);
             outActions.configChanged = true;
         }
-
-        if (ImGui::SliderFloat("Horizontal FOV (deg)", &cfg.horizontalFovDeg, 50.0f, 125.0f, "%.1f")) {
-            outActions.configChanged = true;
-        }
-        if (ImGui::SliderFloat("Max Warp Clamp (deg)", &cfg.maxWarpDeg, 2.0f, 40.0f, "%.1f")) {
-            outActions.configChanged = true;
-        }
+        ImGui::SetItemTooltip("3DoF pinhole perspective rotation vs naive 2D shift vs raw pass-through.");
 
         int sampInt = static_cast<int>(cfg.samplingMode);
         const char* sampModes[] = { "Catmull-Rom 5-Tap (Sharp)", "Bilinear" };
@@ -262,6 +397,7 @@ void ControlPanel::Render(
             cfg.samplingMode = static_cast<SamplingMode>(sampInt);
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Catmull-Rom 5-Tap preserves sharp grid edges during continuous sub-pixel panning.");
 
         int tsInt = static_cast<int>(cfg.timestampSource);
         const char* tsModes[] = { "WGC SystemRelativeTime", "Arrival QPC" };
@@ -269,144 +405,88 @@ void ControlPanel::Render(
             cfg.timestampSource = static_cast<TimestampSource>(tsInt);
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Choose DWM SystemRelativeTime or callback arrival QPC as frame timestamp origin.");
 
         if (ImGui::Checkbox("Late Latching (JIT Scanout)", &cfg.lateLatchingEnabled)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Delay warp dispatch until just before next VBlank (helpful on 60-144 Hz; off recommended at 360 Hz).");
         if (cfg.lateLatchingEnabled) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(140.0f);
+            ImGui::SetNextItemWidth(130.0f);
             if (ImGui::SliderFloat("Margin", &cfg.scanoutSafetyMarginMs, 0.10f, 2.00f, "%.2f ms")) {
                 outActions.configChanged = true;
             }
+            ImGui::SetItemTooltip("Target lead time before VBlank for late-latching warp + Present.");
         }
 
-        ImGui::Separator();
-        if (ImGui::Checkbox("Auto-Calibrate Latency", &cfg.autoCalibrateLatency)) {
-            if (!cfg.autoCalibrateLatency) {
-                cfg.latencyCompensationMs = telemetry.latency.autoLatencyMs;
-            }
+        if (ImGui::SliderFloat("Max Warp Clamp (deg)", &cfg.maxWarpDeg, 2.0f, 40.0f, "%.1f")) {
             outActions.configChanged = true;
         }
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Freeze Latency", &cfg.freezeLatencyCalibration)) {
-            outActions.configChanged = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Reset Lat")) {
-            outActions.requestResetLatency = true;
-        }
-
-        float displayLat = cfg.autoCalibrateLatency ? telemetry.latency.autoLatencyMs : cfg.latencyCompensationMs;
-        ImGui::BeginDisabled(cfg.autoCalibrateLatency);
-        if (ImGui::SliderFloat("Latency Comp (ms)", &displayLat, -20.0f, 120.0f, "%.1f ms")) {
-            cfg.latencyCompensationMs = displayLat;
-            outActions.configChanged = true;
-        }
-        ImGui::EndDisabled();
-        ImGui::TextDisabled("Latency Solver -> Auto: %.2f ms | Window: %u | Solves: %u",
-                            telemetry.latency.autoLatencyMs,
-                            telemetry.latency.sampleWindowSize,
-                            telemetry.latency.solverUpdates);
+        ImGui::SetItemTooltip("Clamp maximum angular reprojection displacement to prevent extreme stretching.");
 
         if (ImGui::Checkbox("Strafe Compensation (Exp.)", &cfg.strafeCompEnabled)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Extrapolate residual screen-space translational flow during steady strafing.");
         if (cfg.strafeCompEnabled) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(140.0f);
+            ImGui::SetNextItemWidth(130.0f);
             if (ImGui::SliderFloat("Strength", &cfg.strafeCompStrength, 0.0f, 1.0f, "%.2f")) {
                 outActions.configChanged = true;
             }
         }
-    }
-
-    // Sensitivity Calibration
-    if (ImGui::CollapsingHeader("Sensitivity Calibration (Optical Flow)", ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (ImGui::Checkbox("Auto-Calibrate Sensitivity", &cfg.autoCalibrateSensitivity)) {
-            if (!cfg.autoCalibrateSensitivity) {
-                cfg.degreesPerCount = telemetry.calibration.degreesPerCount;
-            }
-            outActions.configChanged = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Freeze Calibration", &cfg.freezeCalibration)) {
-            outActions.configChanged = true;
-        }
-
-        float displayDeg = cfg.autoCalibrateSensitivity ? telemetry.calibration.degreesPerCount : cfg.degreesPerCount;
-        ImGui::BeginDisabled(cfg.autoCalibrateSensitivity);
-        if (ImGui::SliderFloat("Deg / Count", &displayDeg, 0.0010f, 0.2000f, "%.4f")) {
-            cfg.degreesPerCount = displayDeg;
-            outActions.configChanged = true;
-        }
-        ImGui::EndDisabled();
 
         if (ImGui::Checkbox("Invert Y Axis", &cfg.invertY)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Invert vertical mouse pitch polarity for both calibration and warping.");
         ImGui::SameLine();
-        if (ImGui::Button("Reset Calibration")) {
+        if (ImGui::Button("Reset Calib")) {
             outActions.requestResetCalibration = true;
         }
-        ImGui::TextDisabled("Valid: %u (Inliers: %u) | Div: %.2f px | Acc: %u | Rej: %u | Flow: (%.2f, %.2f)",
-                            telemetry.calibration.validBlockCount,
-                            telemetry.calibration.inlierBlockCount,
-                            telemetry.calibration.parallaxDivergencePx,
-                            telemetry.calibration.acceptedSamples,
-                            telemetry.calibration.rejectedOutliers,
-                            telemetry.calibration.lastMeasuredDispPxX,
-                            telemetry.calibration.lastMeasuredDispPxY);
-    }
-
-    // Workarounds: HUD Mask, Edge Fill, History Ring, Menu Detection, Overscan
-    if (ImGui::CollapsingHeader("Workarounds (HUD Mask, Edge Fill, Menu, Overscan)", ImGuiTreeNodeFlags_DefaultOpen)) {
-        int edgeInt = static_cast<int>(cfg.edgeFillMode);
-        const char* edgeNames[] = {
-            "Black (Debug)",
-            "Clamped / Extended Edge",
-            "Soft Blur Stretch",
-            "Dithered Blend",
-            "Pull-Push Inpaint (Reflex-Style)"
-        };
-        if (ImGui::Combo("Edge Fill Mode", &edgeInt, edgeNames, IM_ARRAYSIZE(edgeNames))) {
-            cfg.edgeFillMode = static_cast<EdgeFillMode>(edgeInt);
-            outActions.configChanged = true;
+        ImGui::SetItemTooltip("Reset sensitivity auto-calibrator back to initial value.");
+        ImGui::SameLine();
+        if (ImGui::Button("Reset Lat")) {
+            outActions.requestResetLatency = true;
         }
+        ImGui::SetItemTooltip("Reset latency solver window and re-acquire alignment.");
 
+        ImGui::Separator();
         if (ImGui::Checkbox("6-Frame History Ring", &cfg.historyCacheEnabled)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Cache last 6 real game frames to fill newly exposed edges and HUD-erased holes.");
         ImGui::SameLine();
         if (ImGui::Checkbox("1/2 Res Ring", &cfg.historyCacheHalfRes)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Store history ring at half resolution to cut VRAM bandwidth.");
         if (cfg.historyCacheEnabled) {
             if (ImGui::SliderFloat("History TTL (ms)", &cfg.historyTtlMs, 80.0f, 800.0f, "%.0f ms")) {
                 outActions.configChanged = true;
             }
+            ImGui::SetItemTooltip("Expire history slots older than TTL so moving objects do not leave stale pixels.");
         }
 
-        ImGui::Separator();
-        if (ImGui::Checkbox("Temporal HUD Persistence Mask", &cfg.hudMaskEnabled)) {
-            outActions.configChanged = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Clear Mask")) {
-            outActions.requestClearHudMask = true;
-        }
         if (cfg.hudMaskEnabled) {
             if (ImGui::SliderFloat("HUD Mask Threshold", &cfg.hudMaskThreshold, 0.15f, 0.90f, "%.2f")) {
                 outActions.configChanged = true;
+            }
+            ImGui::SetItemTooltip("Persistence confidence cutoff for pinning HUD elements unwarped.");
+            ImGui::SameLine();
+            if (ImGui::Button("Clear Mask")) {
+                outActions.requestClearHudMask = true;
             }
         }
 
         if (ImGui::Checkbox("Overlay Crosshair (Zero-Lag)", &cfg.overlayCrosshairEnabled)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Render a crisp centered overlay reticle unaffected by capture latency.");
         if (cfg.overlayCrosshairEnabled) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(130.0f);
+            ImGui::SetNextItemWidth(120.0f);
             if (ImGui::SliderFloat("Size", &cfg.overlayCrosshairSize, 2.0f, 20.0f, "%.0f px")) {
                 outActions.configChanged = true;
             }
@@ -419,14 +499,16 @@ void ControlPanel::Render(
             cfg.menuPauseMode = static_cast<MenuPauseMode>(menuInt);
             outActions.configChanged = true;
         }
-        if (ImGui::Checkbox("Keep Active When Target Unfocused", &cfg.keepActiveWhenUnfocused)) {
+        ImGui::SetItemTooltip("Automatically bypass warping when an unlocked cursor/menu is detected.");
+        if (ImGui::Checkbox("Keep Active When Unfocused", &cfg.keepActiveWhenUnfocused)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Keep warping live even when clicking the Control Panel window.");
 
-        ImGui::Separator();
-        if (ImGui::Checkbox("Experimental Forced Borderless Overscan", &cfg.overscanEnabled)) {
+        if (ImGui::Checkbox("Forced Borderless Overscan", &cfg.overscanEnabled)) {
             outActions.configChanged = true;
         }
+        ImGui::SetItemTooltip("Expand borderless game slightly past monitor bounds for real overscan pixels.");
         if (cfg.overscanEnabled) {
             if (ImGui::SliderFloat("Overscan Margin %", &cfg.overscanMarginPct, 1.0f, 10.0f, "%.1f%%")) {
                 outActions.configChanged = true;
@@ -435,24 +517,33 @@ void ControlPanel::Render(
         if (ImGui::Checkbox("Force Full Monitor Overlay", &cfg.forceFullMonitorOverlay)) {
             outActions.configChanged = true;
         }
-    }
+        ImGui::SetItemTooltip("Cover full monitor bounds instead of only the game client area.");
 
-    // Tools & Footer
-    ImGui::Separator();
-    if (ImGui::Checkbox("UI Always On Top", &cfg.uiAlwaysOnTop)) {
-        outActions.configChanged = true;
-        outActions.alwaysOnTopChanged = true;
+        ImGui::Separator();
+        ImGui::TextDisabled("Flow %.3f ms | HUD %.3f ms | Ring %.3f ms | Div %.2f deg | Pkts %llu | GPU %+d | TS %s",
+                            telemetry.gpuTimings.opticalFlowMs,
+                            telemetry.gpuTimings.hudMaskMs,
+                            telemetry.gpuTimings.historyCacheMs,
+                            telemetry.calibration.parallaxDivergencePx,
+                            static_cast<unsigned long long>(rawPacketCount),
+                            telemetry.gpuThreadPriority,
+                            telemetry.usingSystemRelativeTime ? "SysRel" : "ArrivalQPC");
+
+        if (ImGui::Checkbox("UI Always On Top", &cfg.uiAlwaysOnTop)) {
+            outActions.configChanged = true;
+            outActions.alwaysOnTopChanged = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reload Shaders")) {
+            outActions.requestReloadShaders = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Save Config")) {
+            outActions.requestSaveConfig = true;
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Logs", &m_showLogs);
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Reload Shaders")) {
-        outActions.requestReloadShaders = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Save Config")) {
-        outActions.requestSaveConfig = true;
-    }
-    ImGui::SameLine();
-    ImGui::Checkbox("Show Logs", &m_showLogs);
 
     if (!telemetry.lastShaderError.empty()) {
         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Shader Error: %s",
@@ -460,7 +551,7 @@ void ControlPanel::Render(
     }
 
     if (m_showLogs) {
-        ImGui::BeginChild("LogBox", ImVec2(-1.0f, 135.0f), true);
+        ImGui::BeginChild("LogBox", ImVec2(-1.0f, 120.0f), true);
         auto logs = Logger::Instance().Snapshot();
         for (const auto& entry : logs) {
             ImVec4 col(0.82f, 0.85f, 0.90f, 1.0f);

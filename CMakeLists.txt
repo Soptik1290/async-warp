@@ -84,6 +84,7 @@ add_executable(AsyncWarp WIN32
     src/pipeline/ReprojectionPipeline.cpp
     src/pipeline/ReprojectionEngine.cpp
     src/ui/ControlPanel.cpp
+    src/bench/LiveBenchmark.cpp
 )
 
 target_include_directories(AsyncWarp PRIVATE
@@ -102,6 +103,8 @@ target_link_libraries(AsyncWarp PRIVATE
     gdi32
     shell32
     ole32
+    winmm
+    windowscodecs
 )
 
 asyncwarp_apply_common_options(AsyncWarp)

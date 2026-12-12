@@ -5,14 +5,39 @@
 #include <avrt.h>
 #include <dwmapi.h>
 #include <objbase.h>
+#include <wincodec.h>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <numeric>
 
 namespace asyncwarp {
 
 namespace {
 constexpr float kDegToRad = 0.017453292519943295f;
 constexpr float kRadToDeg = 57.29577951308232f;
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+void WaitUntilQpc(HANDLE hiResTimer, int64_t targetQpc) {
+    for (;;) {
+        const int64_t now = QpcNow();
+        if (now >= targetQpc) break;
+        const double remMs = QpcToMs(targetQpc - now);
+        if (hiResTimer && remMs > 1.2) {
+            const double sleepMs = remMs - 0.8;
+            LARGE_INTEGER li{};
+            li.QuadPart = -static_cast<LONGLONG>(sleepMs * 10000.0);
+            if (SetWaitableTimer(hiResTimer, &li, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(hiResTimer, 20);
+                continue;
+            }
+        }
+        YieldProcessor();
+    }
+}
 
 RECT ComputeTargetOverlayRect(HWND targetHwnd, bool forceFullMonitor) {
     HMONITOR mon = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
@@ -29,6 +54,123 @@ RECT ComputeTargetOverlayRect(HWND targetHwnd, bool forceFullMonitor) {
         return clientScreen;
     }
     return mi.rcMonitor;
+}
+
+bool SaveBackbufferPngAndMeasureBorder(
+    ID3D11Device* device,
+    ID3D11DeviceContext* ctx,
+    ID3D11Texture2D* backBuffer,
+    const std::string& pngPath,
+    float& outBlackBorderPct) {
+
+    outBlackBorderPct = 0.0f;
+    if (!device || !ctx || !backBuffer || pngPath.empty()) return false;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    backBuffer->GetDesc(&desc);
+    if (desc.Width == 0 || desc.Height == 0) return false;
+
+    D3D11_TEXTURE2D_DESC stgDesc = desc;
+    stgDesc.Usage = D3D11_USAGE_STAGING;
+    stgDesc.BindFlags = 0;
+    stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stgDesc.MiscFlags = 0;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&stgDesc, nullptr, &staging))) {
+        return false;
+    }
+
+    ctx->CopyResource(staging.Get(), backBuffer);
+    ctx->Flush();
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        return false;
+    }
+
+    const uint32_t w = desc.Width;
+    const uint32_t h = desc.Height;
+    const uint32_t bx = (std::max)(1u, static_cast<uint32_t>(static_cast<float>(w) * 0.08f));
+    const uint32_t by = (std::max)(1u, static_cast<uint32_t>(static_cast<float>(h) * 0.08f));
+
+    uint64_t borderTotal = 0;
+    uint64_t borderBlack = 0;
+    std::vector<uint8_t> opaqueBgra(static_cast<size_t>(w) * h * 4u);
+
+    for (uint32_t y = 0; y < h; ++y) {
+        const auto* srcRow = reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+        auto* dstRow = reinterpret_cast<uint32_t*>(opaqueBgra.data() + static_cast<size_t>(y) * w * 4u);
+        const bool isBorderRow = (y < by || y >= h - by);
+
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t px = srcRow[x];
+            dstRow[x] = px | 0xFF000000u;
+            if (isBorderRow || x < bx || x >= w - bx) {
+                ++borderTotal;
+                if ((px & 0x00FFFFFFu) == 0u) {
+                    ++borderBlack;
+                }
+            }
+        }
+    }
+    ctx->Unmap(staging.Get(), 0);
+
+    outBlackBorderPct = (borderTotal > 0)
+        ? (100.0f * static_cast<float>(borderBlack) / static_cast<float>(borderTotal))
+        : 0.0f;
+
+    std::error_code ec;
+    const std::filesystem::path fsPath(pngPath);
+    if (fsPath.has_parent_path()) {
+        std::filesystem::create_directories(fsPath.parent_path(), ec);
+    }
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&wicFactory));
+    if (FAILED(hr) || !wicFactory) return false;
+
+    Microsoft::WRL::ComPtr<IWICStream> stream;
+    hr = wicFactory->CreateStream(&stream);
+    if (FAILED(hr)) return false;
+
+    hr = stream->InitializeFromFilename(fsPath.wstring().c_str(), GENERIC_WRITE);
+    if (FAILED(hr)) return false;
+
+    Microsoft::WRL::ComPtr<IWICBitmapEncoder> encoder;
+    hr = wicFactory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    if (FAILED(hr)) return false;
+
+    hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+    if (FAILED(hr)) return false;
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
+    hr = encoder->CreateNewFrame(&frame, nullptr);
+    if (FAILED(hr)) return false;
+
+    hr = frame->Initialize(nullptr);
+    if (FAILED(hr)) return false;
+
+    hr = frame->SetSize(w, h);
+    if (FAILED(hr)) return false;
+
+    WICPixelFormatGUID pixFmt = GUID_WICPixelFormat32bppBGRA;
+    hr = frame->SetPixelFormat(&pixFmt);
+    if (FAILED(hr)) return false;
+
+    hr = frame->WritePixels(h, w * 4u, static_cast<UINT>(opaqueBgra.size()), opaqueBgra.data());
+    if (FAILED(hr)) return false;
+
+    hr = frame->Commit();
+    if (FAILED(hr)) return false;
+
+    hr = encoder->Commit();
+    return SUCCEEDED(hr);
 }
 } // namespace
 
@@ -105,26 +247,81 @@ TelemetrySnapshot ReprojectionEngine::GetTelemetry() const {
     return m_telemetry;
 }
 
-void ReprojectionEngine::PaceTearingFrame(int64_t frameStartQpc, int targetFps) {
+void ReprojectionEngine::BeginBenchWindow() {
+    std::lock_guard<std::mutex> lock(m_benchMutex);
+    m_benchDtMs.clear();
+    m_benchDtMs.reserve(2048);
+    m_benchScanoutAgeSum = 0.0;
+    m_benchLatchDelaySum = 0.0;
+    m_benchGpuWarpSum = 0.0;
+    m_benchGpuInpaintSum = 0.0;
+    m_benchGpuFlowSum = 0.0;
+    m_benchCount = 0;
+    m_benchLastFrameQpc = 0;
+    m_hasDumpStats = false;
+    m_lastDumpBlackBorderPct = 0.0f;
+    m_benchActive.store(true);
+}
+
+BenchFrameStats ReprojectionEngine::EndBenchWindow() {
+    m_benchActive.store(false);
+    BenchFrameStats out{};
+
+    std::lock_guard<std::mutex> lock(m_benchMutex);
+    out.blackBorderPct = m_lastDumpBlackBorderPct;
+    out.sampleCount = m_benchCount;
+
+    if (!m_benchDtMs.empty()) {
+        const double totalMs = std::accumulate(m_benchDtMs.begin(), m_benchDtMs.end(), 0.0);
+        const double meanDt = totalMs / static_cast<double>(m_benchDtMs.size());
+        out.overlayHzAvg = (meanDt > 0.01) ? static_cast<float>(1000.0 / meanDt) : 0.0f;
+
+        std::vector<float> sorted = m_benchDtMs;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t p99Idx = (std::min)(sorted.size() - 1, static_cast<size_t>(static_cast<double>(sorted.size()) * 0.99));
+        out.frameTimeP99Ms = sorted[p99Idx];
+        out.overlayHzP01 = (out.frameTimeP99Ms > 0.01f) ? (1000.0f / out.frameTimeP99Ms) : 0.0f;
+    }
+
+    if (m_benchCount > 0) {
+        const double inv = 1.0 / static_cast<double>(m_benchCount);
+        out.inputToScanoutAgeAvgMs = static_cast<float>(m_benchScanoutAgeSum * inv);
+        out.lateLatchDelayAvgMs = static_cast<float>(m_benchLatchDelaySum * inv);
+        out.gpuWarpAvgMs = static_cast<float>(m_benchGpuWarpSum * inv);
+        out.gpuInpaintAvgMs = static_cast<float>(m_benchGpuInpaintSum * inv);
+        out.gpuFlowAvgMs = static_cast<float>(m_benchGpuFlowSum * inv);
+    }
+    return out;
+}
+
+void ReprojectionEngine::RequestBackbufferDump(const std::string& pngPath) {
+    std::lock_guard<std::mutex> lock(m_benchMutex);
+    m_pendingDumpPath = pngPath;
+}
+
+bool ReprojectionEngine::ConsumeBackbufferDumpStats(float& outBlackBorderPct) {
+    std::lock_guard<std::mutex> lock(m_benchMutex);
+    if (!m_hasDumpStats) return false;
+    outBlackBorderPct = m_lastDumpBlackBorderPct;
+    m_hasDumpStats = false;
+    return true;
+}
+
+void ReprojectionEngine::PaceTearingFrame(HANDLE hiResTimer, int64_t frameStartQpc, int targetFps) {
     if (targetFps <= 0) return;
     const double targetMs = 1000.0 / static_cast<double>(targetFps);
     const int64_t targetTicks = MsToQpc(targetMs);
-    const int64_t deadline = frameStartQpc + targetTicks;
-
-    for (;;) {
-        const int64_t now = QpcNow();
-        if (now >= deadline) break;
-        const double remMs = QpcToMs(deadline - now);
-        if (remMs > 2.0) {
-            Sleep(1);
-        } else {
-            YieldProcessor();
-        }
-    }
+    WaitUntilQpc(hiResTimer, frameStartQpc + targetTicks);
 }
 
 void ReprojectionEngine::RenderThreadMain() {
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    HANDLE hiResTimer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!hiResTimer) {
+        hiResTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
 
     DWORD mmcssTaskIdx = 0;
     HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Games", &mmcssTaskIdx);
@@ -161,8 +358,9 @@ void ReprojectionEngine::RenderThreadMain() {
     };
 
     uint32_t currentAdapterIdx = cfg.adapterIndex;
-    if (!dx.Initialize(currentAdapterIdx)) {
+        if (!dx.Initialize(currentAdapterIdx)) {
         publishError("Failed to initialize D3D11 device on selected adapter");
+        if (hiResTimer) CloseHandle(hiResTimer);
         if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
         if (SUCCEEDED(coHr)) CoUninitialize();
         m_running.store(false);
@@ -288,16 +486,32 @@ void ReprojectionEngine::RenderThreadMain() {
         overlay.WaitForNextFrame(50);
 
         // Late Latching (JIT Scanout Pacing): wait until shortly before next VBlank scanout
-        // before latching Raw Input mouse delta and dispatching the warp pass.
+        // using the target monitor's actual refresh rate (never stalling on a 60 Hz DWM secondary period).
         measuredLateLatchDelayMs = 0.0f;
         predictedScanoutQpc = 0;
         if (cfg.lateLatchingEnabled && cfg.presentMode == PresentMode::VSyncMonitorRefresh) {
+            int64_t monitorPeriod = 0;
+            HMONITOR mon = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi)) {
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                    dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+                    monitorPeriod = QpcFrequency() / static_cast<int64_t>(dm.dmDisplayFrequency);
+                }
+            }
+
             DWM_TIMING_INFO dti{};
             dti.cbSize = sizeof(dti);
             if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &dti)) &&
                 dti.qpcVBlank > 0 && dti.qpcRefreshPeriod > 0) {
                 const int64_t nowQpc = QpcNow();
-                const int64_t period = static_cast<int64_t>(dti.qpcRefreshPeriod);
+                int64_t period = static_cast<int64_t>(dti.qpcRefreshPeriod);
+                if (monitorPeriod > 0 && period > static_cast<int64_t>(static_cast<double>(monitorPeriod) * 1.15)) {
+                    period = monitorPeriod;
+                }
                 int64_t nextVb = static_cast<int64_t>(dti.qpcVBlank);
                 if (nextVb <= nowQpc) {
                     const int64_t steps = (nowQpc - nextVb) / period + 1;
@@ -306,15 +520,9 @@ void ReprojectionEngine::RenderThreadMain() {
                 predictedScanoutQpc = nextVb;
                 const int64_t safetyTicks = MsToQpc(static_cast<double>(std::clamp(cfg.scanoutSafetyMarginMs, 0.1f, 2.5f)));
                 const int64_t targetDispatch = nextVb - safetyTicks;
-                if (targetDispatch > nowQpc && QpcToMs(targetDispatch - nowQpc) < 12.0) {
+                if (targetDispatch > nowQpc && (targetDispatch - nowQpc) < period) {
                     const int64_t latchWaitStart = nowQpc;
-                    for (;;) {
-                        const int64_t cur = QpcNow();
-                        if (cur >= targetDispatch) break;
-                        const double remMs = QpcToMs(targetDispatch - cur);
-                        if (remMs > 1.8) Sleep(1);
-                        else YieldProcessor();
-                    }
+                    WaitUntilQpc(hiResTimer, targetDispatch);
                     measuredLateLatchDelayMs = static_cast<float>(QpcToMs(QpcNow() - latchWaitStart));
                 }
             }
@@ -323,6 +531,13 @@ void ReprojectionEngine::RenderThreadMain() {
         const int64_t loopStartQpc = QpcNow();
         const float dtSec = static_cast<float>(QpcToSec(loopStartQpc - lastLoopQpc));
         lastLoopQpc = loopStartQpc;
+
+        // Update menu/cursor pause state upfront so calibration & HUD learning respect paused state
+        const MenuState menuState = menuDetector.Update(
+            targetHwnd,
+            cfg.menuPauseMode,
+            cfg.keepActiveWhenUnfocused,
+            dtSec);
 
         // Overscan update & overlay bounds tracking
         const OverscanUVBounds uvBounds = overscan.Update(targetHwnd, cfg.overscanEnabled, cfg.overscanMarginPct);
@@ -376,6 +591,8 @@ void ReprojectionEngine::RenderThreadMain() {
                 ? calibrator.Report().degreesPerCount
                 : cfg.degreesPerCount;
 
+            const bool freezeHudLearning = menuState.pausedForMenu || calibrator.Report().highParallaxStrafe;
+
             pipeline.ProcessNewGameFrame(
                 dx.Context(),
                 stagingCaptureTex.Get(),
@@ -387,17 +604,28 @@ void ReprojectionEngine::RenderThreadMain() {
                 cfg,
                 uvBounds,
                 activeDegPerCount,
-                &profiler);
+                &profiler,
+                menuState.pausedForMenu,
+                freezeHudLearning);
         }
 
         // Non-blocking calibration readback -> runs ONLY when GPU OpticalFlow actually finished
         CompletedFlowSample completedFlow{};
-        if (pipeline.PollOpticalFlowCalibration(dx.Context(), calibrator, cfg, &completedFlow)) {
+        if (pipeline.PollOpticalFlowCalibration(
+                dx.Context(), calibrator, cfg, &completedFlow, &m_rawInput, activeLatencyMs)) {
             const float activeDegPerCount = cfg.autoCalibrateSensitivity
                 ? completedFlow.calibration.degreesPerCount
                 : cfg.degreesPerCount;
 
-            if (completedFlow.calibration.inlierBlockCount >= 12) {
+            const bool unsaturatedFlow =
+                !completedFlow.wasMenuPaused &&
+                !menuState.pausedForMenu &&
+                completedFlow.calibration.inlierBlockCount >= 10 &&
+                std::abs(completedFlow.calibration.lastMeasuredDispPxX) <= 20.0f &&
+                std::abs(completedFlow.calibration.lastMeasuredDispPxY) <= 13.0f &&
+                std::abs(completedFlow.calibration.measuredYawDeg) <= 15.0f;
+
+            if (unsaturatedFlow) {
                 latencyCalibrator.ProcessObservation(
                     m_rawInput,
                     completedFlow.prevBaseQpc,
@@ -413,7 +641,8 @@ void ReprojectionEngine::RenderThreadMain() {
             }
 
             // Optional residual translational strafe rate (flow minus mouse-predicted rotation)
-            if (cfg.strafeCompEnabled && completedFlow.calibration.inlierBlockCount >= 12 &&
+            if (cfg.strafeCompEnabled && !completedFlow.wasMenuPaused &&
+                completedFlow.calibration.inlierBlockCount >= 10 &&
                 completedFlow.frameDtSec > 0.002f) {
                 const float tanHalfFovX = (std::max)(std::tan(0.5f * cfg.horizontalFovDeg * kDegToRad), 0.1f);
                 const float aspect = static_cast<float>((std::max)(1u, overlay.Width())) /
@@ -447,13 +676,6 @@ void ReprojectionEngine::RenderThreadMain() {
                 residualRateUvPerSecY = 0.0f;
             }
         }
-
-        // Update menu/cursor pause state
-        const MenuState menuState = menuDetector.Update(
-            targetHwnd,
-            cfg.menuPauseMode,
-            cfg.keepActiveWhenUnfocused,
-            dtSec);
 
         // Read freshest accumulated Raw Input mouse delta right before warping!
         const float currentLatencyMs = cfg.autoCalibrateLatency
@@ -503,25 +725,49 @@ void ReprojectionEngine::RenderThreadMain() {
 
         profiler.EndFrame(dx.Context());
 
+        {
+            std::string dumpPath;
+            {
+                std::lock_guard<std::mutex> lock(m_benchMutex);
+                if (!m_pendingDumpPath.empty()) {
+                    dumpPath = std::move(m_pendingDumpPath);
+                    m_pendingDumpPath.clear();
+                }
+            }
+            if (!dumpPath.empty()) {
+                float borderPct = 0.0f;
+                if (SaveBackbufferPngAndMeasureBorder(
+                        dx.Device(), dx.Context(), overlay.GetBackBufferTexture(), dumpPath, borderPct)) {
+                    std::lock_guard<std::mutex> lock(m_benchMutex);
+                    m_lastDumpBlackBorderPct = borderPct;
+                    m_hasDumpStats = true;
+                    AW_LOG_INFO("Saved backbuffer dump: %s (blackBorder=%.2f%%)", dumpPath.c_str(), borderPct);
+                }
+            }
+        }
+
         const bool useTearing = (cfg.presentMode == PresentMode::AllowTearing) && dx.IsTearingSupported();
         if (!overlay.Present(useTearing)) {
             publishError("SwapChain Present failed (device reset/lost)");
             break;
         }
 
+        // Capture postPresentQpc immediately after Present() so pacing sleep never inflates scanout age
+        const int64_t postPresentQpc = QpcNow();
+
         if (useTearing) {
-            PaceTearingFrame(loopStartQpc, cfg.tearingTargetFps);
+            PaceTearingFrame(hiResTimer, loopStartQpc, cfg.tearingTargetFps);
         }
 
         ++overlayFramesInWindow;
-        const int64_t postPresentQpc = QpcNow();
-        const double windowSec = QpcToSec(postPresentQpc - fpsWindowStartQpc);
+        const int64_t endLoopQpc = QpcNow();
+        const double windowSec = QpcToSec(endLoopQpc - fpsWindowStartQpc);
         if (windowSec >= 0.35) {
             measuredOverlayFps = static_cast<float>(static_cast<double>(overlayFramesInWindow) / windowSec);
             measuredCapturedFps = static_cast<float>(static_cast<double>(capturedFramesInWindow) / windowSec);
             overlayFramesInWindow = 0;
             capturedFramesInWindow = 0;
-            fpsWindowStartQpc = postPresentQpc;
+            fpsWindowStartQpc = endLoopQpc;
 
             fpsHist.Push(measuredOverlayFps);
             gpuHist.Push(profiler.LatestTimings().totalWarpPassMs);
@@ -566,6 +812,27 @@ void ReprojectionEngine::RenderThreadMain() {
             fpsHist.CopyOrdered(m_telemetry.overlayFpsHistory);
             gpuHist.CopyOrdered(m_telemetry.gpuWarpMsHistory);
         }
+
+        if (m_benchActive.load(std::memory_order_relaxed)) {
+            const int64_t benchNow = endLoopQpc;
+            std::lock_guard<std::mutex> lock(m_benchMutex);
+            if (m_benchLastFrameQpc > 0 && benchNow > m_benchLastFrameQpc) {
+                const float dtMsFrame = static_cast<float>(QpcToMs(benchNow - m_benchLastFrameQpc));
+                m_benchDtMs.push_back(dtMsFrame);
+            }
+            m_benchLastFrameQpc = benchNow;
+
+            const float cpuDispatchToPresentMs = static_cast<float>(QpcToMs(postPresentQpc - preWarpQpc));
+            const float curScanoutAge = (predictedScanoutQpc > preWarpQpc)
+                ? static_cast<float>(QpcToMs(predictedScanoutQpc - preWarpQpc))
+                : (cpuDispatchToPresentMs + profiler.LatestTimings().totalWarpPassMs);
+            m_benchScanoutAgeSum += curScanoutAge;
+            m_benchLatchDelaySum += measuredLateLatchDelayMs;
+            m_benchGpuWarpSum += profiler.LatestTimings().reprojectMs;
+            m_benchGpuInpaintSum += profiler.LatestTimings().inpaintPullPushMs;
+            m_benchGpuFlowSum += profiler.LatestTimings().opticalFlowMs;
+            ++m_benchCount;
+        }
     }
 
     // Guaranteed cleanup in reverse order; always restore overscan window rect!
@@ -578,6 +845,7 @@ void ReprojectionEngine::RenderThreadMain() {
     pipeline.Shutdown();
     dx.Shutdown();
 
+    if (hiResTimer) CloseHandle(hiResTimer);
     if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
     if (SUCCEEDED(coHr)) CoUninitialize();
     m_running.store(false);

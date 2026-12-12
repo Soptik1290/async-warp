@@ -140,13 +140,13 @@ void CSHudFillH(uint3 dtid : SV_DispatchThreadID)
     float3 prevRGB = gFramePrev.SampleLevel(gLinearClamp, sampleUV, 0).rgb;
     float staticDiff = length(currRGB - prevRGB);
 
-    if (staticDiff >= 0.030)
+    if (staticDiff >= 0.015)
     {
         gHudTempOut[dtid.xy] = float2(seed, 0.0);
         return;
     }
 
-    const int radius = 36; // up to ~144 full-res px wide solid HUD box
+    const int radius = 24; // covers up to ~96 full-res px wide solid HUD elements without bridging scene specks
     float maxL = 0.0;
     float maxR = 0.0;
     int x = (int)dtid.x;
@@ -176,13 +176,13 @@ void CSHudFillV(uint3 dtid : SV_DispatchThreadID)
     float seed = sh.x;
     float hEnclosed = sh.y;
 
-    if (seed >= 0.55 || hEnclosed < 0.45)
+    if (seed >= 0.55 || hEnclosed < 0.70)
     {
         gMaskOut[dtid.xy] = seed;
         return;
     }
 
-    const int radius = 36;
+    const int radius = 24;
     float maxU = 0.0;
     float maxD = 0.0;
     int x = (int)dtid.x;
@@ -198,7 +198,7 @@ void CSHudFillV(uint3 dtid : SV_DispatchThreadID)
     }
 
     float vEnclosed = min(maxU, maxD);
-    float enclosed = min(hEnclosed, vEnclosed);
+    float enclosed = (hEnclosed >= 0.70 && vEnclosed >= 0.70) ? min(hEnclosed, vEnclosed) : 0.0;
     gMaskOut[dtid.xy] = max(seed, enclosed);
 }
 

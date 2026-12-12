@@ -19,6 +19,7 @@ CMakeUserPresets.json
 *.idb
 *.log
 
-# Runtime config / UI state
+# Runtime config / UI state & benchmark outputs
 asyncwarp_config.json
 imgui.ini
+bench_results/

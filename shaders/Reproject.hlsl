@@ -201,7 +201,7 @@ static void ComputeReprojectedRay(
 
 static float SampleDilatedHudMask(float2 uv01)
 {
-    float2 off = 2.0 / max(screenSize, float2(1.0, 1.0));
+    float2 off = 3.5 / max(screenSize, float2(1.0, 1.0));
     float m = gHudMask.SampleLevel(gLinearClamp, uv01, 0);
     m = max(m, gHudMask.SampleLevel(gLinearClamp, clamp(uv01 + float2(-off.x, 0.0), 0.0, 1.0), 0));
     m = max(m, gHudMask.SampleLevel(gLinearClamp, clamp(uv01 + float2( off.x, 0.0), 0.0, 1.0), 0));

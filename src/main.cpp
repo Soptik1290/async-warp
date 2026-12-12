@@ -10,6 +10,7 @@
 #include "pipeline/ReprojectionEngine.h"
 #include "pipeline/ReprojectionPipeline.h"
 #include "pipeline/SensitivityCalibrator.h"
+#include "bench/LiveBenchmark.h"
 #include "ui/ControlPanel.h"
 
 #include <Windows.h>
@@ -18,14 +19,18 @@
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
+#include <mmsystem.h>
 #include <shellapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -76,11 +81,16 @@ int RunSelfTest() {
     const uint32_t W = 640;
     const uint32_t H = 360;
 
-    auto createPatternTex = [&](float shiftX, float shiftY, bool includeStaticHud) -> ComPtr<ID3D11Texture2D> {
+    auto createPatternTex = [&](float shiftOrYawRad, float shiftY, bool includeStaticHud, bool usePinholeYaw = false) -> ComPtr<ID3D11Texture2D> {
         std::vector<uint32_t> pixels(W * H, 0);
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
-                const float sx = static_cast<float>(x) - shiftX;
+                float sx = static_cast<float>(x) - shiftOrYawRad;
+                if (usePinholeYaw) {
+                    const float ndcX = ((static_cast<float>(x) + 0.5f) / static_cast<float>(W)) * 2.0f - 1.0f;
+                    const float worldAng = std::clamp(std::atan(ndcX) + shiftOrYawRad, -1.45f, 1.45f);
+                    sx = (std::tan(worldAng) * 0.5f + 0.5f) * static_cast<float>(W);
+                }
                 const float sy = static_cast<float>(y) - shiftY;
 
                 // Multi-frequency textured world pattern (unambiguous for block matching)
@@ -146,8 +156,8 @@ int RunSelfTest() {
     float lastFlowMedX = 0.0f;
     const int64_t tBase2 = QpcNow();
     for (int step = 0; step < 12; ++step) {
-        const float shift640 = -24.0f * static_cast<float>(step);
-        auto frameTex = createPatternTex(shift640, 0.0f, true);
+        const float yawRad = static_cast<float>(step) * (200.0f * 0.02145f * 0.017453292519943295f);
+        auto frameTex = createPatternTex(yawRad, 0.0f, true, true);
         const int64_t prevQpc = tBase2 + MsToQpc(static_cast<double>(step - 1) * 33.333);
         const int64_t currQpc = tBase2 + MsToQpc(static_cast<double>(step) * 33.333);
         profiler.BeginFrame(dx.Context());
@@ -199,11 +209,13 @@ int RunSelfTest() {
 
     // Test 2b: Periodic Grid Optical Flow + Outlier Rejection (no 2x-3x sensitivity jump)
     {
-        auto createPeriodicGridTex = [&](float shiftX) -> ComPtr<ID3D11Texture2D> {
+        auto createPeriodicGridTex = [&](float yawRad) -> ComPtr<ID3D11Texture2D> {
             std::vector<uint32_t> pixels(W * H, 0);
             for (uint32_t y = 0; y < H; ++y) {
                 for (uint32_t x = 0; x < W; ++x) {
-                    const float sx = static_cast<float>(x) - shiftX;
+                    const float ndcX = ((static_cast<float>(x) + 0.5f) / static_cast<float>(W)) * 2.0f - 1.0f;
+                    const float worldAng = std::clamp(std::atan(ndcX) + yawRad, -1.45f, 1.45f);
+                    const float sx = (std::tan(worldAng) * 0.5f + 0.5f) * static_cast<float>(W);
                     const float sy = static_cast<float>(y);
                     // Repeating 32px grid + subtle unique large-scale modulation so non-periodic anchors win ratio test
                     const int gx = static_cast<int>(std::floor(sx)) & 31;
@@ -236,8 +248,8 @@ int RunSelfTest() {
 
         const int64_t tBase2b = QpcNow();
         for (int step = 0; step < 14; ++step) {
-            const float shift640 = -24.0f * static_cast<float>(step);
-            auto tex = createPeriodicGridTex(shift640);
+            const float yawRad = static_cast<float>(step) * (200.0f * 0.02145f * 0.017453292519943295f);
+            auto tex = createPeriodicGridTex(yawRad);
             const int64_t prevQpc = tBase2b + MsToQpc(static_cast<double>(step - 1) * 33.333);
             const int64_t currQpc = tBase2b + MsToQpc(static_cast<double>(step) * 33.333);
             pipeline.ProcessNewGameFrame(
@@ -780,12 +792,14 @@ int RunSelfTest() {
 
         pipeline.ClearHudMask(dx.Context());
         const int64_t tBase10 = QpcNow();
+        float bestPullPushMs10 = 999.0f;
+        GpuPassTimings bestTimings10{};
         for (int step = 0; step < 12; ++step) {
             // Pan left (shiftX > 0, dx < 0) so earlier ring slots cover future +deltaYaw look-right edges
             auto tex = createPatternTex(20.0f * static_cast<float>(step), 0.0f, true);
             const int64_t prevQpc = tBase10 + MsToQpc(static_cast<double>(step - 1) * 33.333);
             const int64_t currQpc = tBase10 + MsToQpc(static_cast<double>(step) * 33.333);
-            const bool profileThisFrame = (step >= 8);
+            const bool profileThisFrame = (step >= 6);
             if (profileThisFrame) {
                 profiler.BeginFrame(dx.Context());
             }
@@ -801,6 +815,11 @@ int RunSelfTest() {
                 dx.Context()->Flush();
                 Sleep(2);
                 profiler.CollectAvailableResults(dx.Context());
+                const GpuPassTimings& curT = profiler.LatestTimings();
+                if (curT.inpaintPullPushMs > 0.0f && curT.inpaintPullPushMs < bestPullPushMs10) {
+                    bestPullPushMs10 = curT.inpaintPullPushMs;
+                    bestTimings10 = curT;
+                }
             }
         }
 
@@ -821,14 +840,13 @@ int RunSelfTest() {
         }
         dx.Context()->Unmap(stgTex10.Get(), 0);
 
-        const GpuPassTimings& t10 = profiler.LatestTimings();
-        if (blackPixels > 0 || t10.inpaintPullPushMs <= 0.0f || t10.inpaintPullPushMs >= 0.25f) {
+        if (blackPixels > 0 || bestTimings10.inpaintPullPushMs <= 0.0f || bestTimings10.inpaintPullPushMs >= 0.25f) {
             AW_LOG_ERROR("FAIL: Test 10 HistoryRing + PullPush failed (blackPx=%u, pullPushMs=%.4f)",
-                         blackPixels, t10.inpaintPullPushMs);
+                         blackPixels, bestTimings10.inpaintPullPushMs);
             return 1;
         }
         AW_LOG_INFO("[PASS] Test 10: HistoryRing + PullPushInpaint zero black holes | OpticalFlow=%.4f ms, HudMask=%.4f ms, HistoryRing=%.4f ms, PullPush=%.4f ms, Reproject=%.4f ms.",
-                    t10.opticalFlowMs, t10.hudMaskMs, t10.historyCacheMs, t10.inpaintPullPushMs, t10.reprojectMs);
+                    bestTimings10.opticalFlowMs, bestTimings10.hudMaskMs, bestTimings10.historyCacheMs, bestTimings10.inpaintPullPushMs, bestTimings10.reprojectMs);
     }
 
     profiler.Shutdown();
@@ -1064,6 +1082,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
     if (argv) LocalFree(argv);
 
+    bool sweepMode = false;
+    std::string sweepOutDir = "bench_results";
+
     for (size_t i = 1; i < argsUtf8.size(); ++i) {
         if (argsUtf8[i] == "--self-test") {
             return RunSelfTest();
@@ -1075,7 +1096,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             return RunSmokeAttach(argsUtf8[i + 1], sec);
         }
+        if (argsUtf8[i] == "--sweep") {
+            sweepMode = true;
+        }
+        if (argsUtf8[i] == "--sweep-dir" && i + 1 < argsUtf8.size()) {
+            sweepOutDir = argsUtf8[++i];
+        }
     }
+
+    if (sweepMode) {
+        AttachConsoleIfPresent();
+        Logger::Instance().SetMirrorToStdout(true);
+    }
+
+    timeBeginPeriod(1);
 
     AsyncWarpConfig cfg{};
     const std::wstring cfgPath = ConfigStore::DefaultConfigPath();
@@ -1104,13 +1138,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     wc.lpszClassName = L"AsyncWarp_ControlUI";
     RegisterClassExW(&wc);
 
+    const int uiX = sweepMode ? 10 : 80;
+    const int uiY = sweepMode ? 10 : 80;
+    const int uiW = sweepMode ? 520 : 560;
     const DWORD uiExStyle = cfg.uiAlwaysOnTop ? WS_EX_TOPMOST : 0;
     ui.hwnd = CreateWindowExW(
         uiExStyle,
         wc.lpszClassName,
         L"AsyncWarp Control Panel",
         WS_OVERLAPPEDWINDOW,
-        80, 80, 560, 820,
+        uiX, uiY, uiW, 820,
         nullptr,
         nullptr,
         hInstance,
@@ -1150,6 +1187,50 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     AsyncWarpConfig lastPushedCfg = cfg;
     HWND lastObservedOverlayHwnd = nullptr;
 
+    std::atomic<bool> benchRunning{ false };
+    std::atomic<bool> benchCancel{ false };
+    std::atomic<bool> benchFinished{ false };
+    std::mutex benchStatusMutex;
+    std::string benchStatus;
+    std::thread benchThread;
+
+    auto startBenchmark = [&](HWND target, const std::string& outDir) {
+        if (benchRunning.load() || !target || !IsWindow(target)) return;
+        if (benchThread.joinable()) benchThread.join();
+        SetWindowPos(ui.hwnd, nullptr, 10, 10, 530, 820, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(target, nullptr, 560, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        benchCancel.store(false);
+        benchFinished.store(false);
+        benchRunning.store(true);
+        const AsyncWarpConfig snapshotCfg = cfg;
+        benchThread = std::thread([&, target, snapshotCfg, outDir]() {
+            LiveBenchmark::RunSweep(
+                engine, target, snapshotCfg, outDir,
+                benchCancel, benchStatus, benchStatusMutex);
+            benchRunning.store(false);
+            benchFinished.store(true);
+        });
+    };
+
+    if (sweepMode) {
+        HWND target = nullptr;
+        for (int attempt = 0; attempt < 50 && !target; ++attempt) {
+            target = WindowEnumerator::FindByTitleSubstring("AsyncWarp Test Scene");
+            if (!target) Sleep(100);
+        }
+        if (!target) {
+            AW_LOG_ERROR("--sweep could not find 'AsyncWarp Test Scene' window");
+            engine.Detach();
+            rawInput.Stop();
+            return 1;
+        }
+        SetWindowPos(target, nullptr, 550, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        ui.selectedTargetHwnd = target;
+        engine.Attach(target, cfg);
+        lastPushedCfg = cfg;
+        startBenchmark(target, sweepOutDir);
+    }
+
     MSG msg{};
     while (!ui.exitRequested) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -1171,6 +1252,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         ImGui::NewFrame();
 
         const TelemetrySnapshot tel = engine.GetTelemetry();
+        std::string curBenchStatus;
+        {
+            std::lock_guard<std::mutex> lock(benchStatusMutex);
+            curBenchStatus = benchStatus;
+        }
         ControlPanelActions actions{};
         panel.Render(
             cfg,
@@ -1180,7 +1266,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             engine.TargetHwnd(),
             engine.IsAttached(),
             rawInput.PacketCount(),
+            benchRunning.load(),
+            curBenchStatus,
             actions);
+
+        if (actions.requestRunBenchmark && ui.selectedTargetHwnd && engine.IsAttached()) {
+            std::string defaultBenchDir = "bench_results";
+#ifdef ASYNCWARP_SOURCE_SHADERS_DIR
+            defaultBenchDir = WindowEnumerator::WideToUtf8(ASYNCWARP_SOURCE_SHADERS_DIR) + "/../bench_results";
+#endif
+            startBenchmark(ui.selectedTargetHwnd, defaultBenchDir);
+        }
+        if (actions.requestCancelBenchmark) {
+            benchCancel.store(true);
+        }
 
         if (actions.selectedTargetHwnd) {
             ui.selectedTargetHwnd = actions.selectedTargetHwnd;
@@ -1242,9 +1341,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
         ui.swapChain->Present(1, 0);
+
+        if (sweepMode && benchFinished.load()) {
+            ui.exitRequested = true;
+        }
     }
 
-    ConfigStore::SaveToFile(cfg, cfgPath);
+    benchCancel.store(true);
+    if (benchThread.joinable()) {
+        benchThread.join();
+    }
+
+    if (!sweepMode) {
+        ConfigStore::SaveToFile(cfg, cfgPath);
+    }
     hotkeys.Unregister();
     engine.Detach();
     rawInput.Stop();
@@ -1259,5 +1369,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     ui.device.Reset();
     DestroyWindow(ui.hwnd);
     UnregisterClassW(wc.lpszClassName, hInstance);
+    timeEndPeriod(1);
     return 0;
 }

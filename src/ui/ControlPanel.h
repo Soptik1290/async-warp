@@ -19,6 +19,8 @@ struct ControlPanelActions {
     bool requestClearHudMask = false;
     bool requestReloadShaders = false;
     bool requestSaveConfig = false;
+    bool requestRunBenchmark = false;
+    bool requestCancelBenchmark = false;
     bool configChanged = false;
     bool alwaysOnTopChanged = false;
     HWND selectedTargetHwnd = nullptr;
@@ -35,10 +37,13 @@ public:
         HWND currentTargetHwnd,
         bool isAttached,
         uint64_t rawPacketCount,
+        bool isBenchmarkRunning,
+        const std::string& benchmarkStatus,
         ControlPanelActions& outActions);
 
 private:
     int m_selectedWindowIdx = 0;
+    int m_selectedPresetIdx = 0;
     bool m_showLogs = false;
 };
 

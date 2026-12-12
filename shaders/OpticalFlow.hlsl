@@ -121,7 +121,7 @@ void CSSparseBlockMatch(uint3 gid : SV_GroupID)
 
     // Reject flat / low-texture blocks
     uint idx = row * gridCols + col;
-    if (blockVar < 0.0008)
+    if (blockVar < 0.0005)
     {
         BlockFlow emptyRes;
         emptyRes.dispPx = float2(0.0, 0.0);
@@ -182,7 +182,7 @@ void CSSparseBlockMatch(uint3 gid : SV_GroupID)
     }
 
     float ratio = bestFineSad / max(secondBestSad, 1e-5);
-    float ratioPass = (ratio <= 0.80) ? saturate((0.80 - ratio) / 0.35) : 0.0;
+    float ratioPass = (ratio <= 0.86) ? saturate((0.86 - ratio) / 0.35) : 0.0;
 
     // Sub-pixel 1D parabolic refinement
     float sL = ComputeBlockSADFast(origin, bestFine + int2(-1, 0));

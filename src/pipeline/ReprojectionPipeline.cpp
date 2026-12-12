@@ -475,7 +475,9 @@ void ReprojectionPipeline::ProcessNewGameFrame(
     const AsyncWarpConfig& cfg,
     const OverscanUVBounds& uvBounds,
     float degPerCount,
-    GpuProfiler* profiler) {
+    GpuProfiler* profiler,
+    bool wasMenuPaused,
+    bool freezeHudLearning) {
 
     if (!ctx || !newlyAcquiredTex) return;
 
@@ -606,7 +608,7 @@ void ReprojectionPipeline::ProcessNewGameFrame(
 
             ctx->CopyResource(m_flowStaging[m_writeStagingIdx].Get(), m_flowBuffer.Get());
             m_pendingFlowMeta[m_writeStagingIdx] = PendingFlowMeta{
-                prevBaseQpc, currBaseQpc, frameMouseDx, frameMouseDy, frameDtSec, true
+                prevBaseQpc, currBaseQpc, frameMouseDx, frameMouseDy, frameDtSec, wasMenuPaused, true
             };
             m_readStagingIdx = m_writeStagingIdx;
             m_writeStagingIdx = (m_writeStagingIdx + 1) % 2;
@@ -632,7 +634,7 @@ void ReprojectionPipeline::ProcessNewGameFrame(
         cbHud.tanHalfFovY = tanHalfFovY;
         cbHud.maskW = m_maskW;
         cbHud.maskH = m_maskH;
-        cbHud.motionActive = movedEnough ? 1.0f : 0.0f;
+        cbHud.motionActive = (movedEnough && !freezeHudLearning) ? 1.0f : 0.0f;
         UploadCB(ctx, m_cbHudMask.Get(), cbHud);
 
         ID3D11Buffer* cbs[] = { m_cbHudMask.Get() };
@@ -694,7 +696,9 @@ bool ReprojectionPipeline::PollOpticalFlowCalibration(
     ID3D11DeviceContext* ctx,
     SensitivityCalibrator& calibrator,
     const AsyncWarpConfig& cfg,
-    CompletedFlowSample* outCompleted) {
+    CompletedFlowSample* outCompleted,
+    const RawInputManager* rawInput,
+    float activeLatencyMs) {
 
     if (!ctx) return false;
 
@@ -710,13 +714,39 @@ bool ReprojectionPipeline::PollOpticalFlowCalibration(
             continue;
         }
         if (SUCCEEDED(hr)) {
+            if (meta.wasMenuPaused) {
+                ctx->Unmap(m_flowStaging[idx].Get(), 0);
+                if (outCompleted) {
+                    outCompleted->prevBaseQpc = meta.prevBaseQpc;
+                    outCompleted->currBaseQpc = meta.currBaseQpc;
+                    outCompleted->mouseDx = 0;
+                    outCompleted->mouseDy = 0;
+                    outCompleted->frameDtSec = meta.frameDtSec;
+                    outCompleted->wasMenuPaused = true;
+                    outCompleted->calibration = calibrator.Report();
+                }
+                meta.active = false;
+                return false;
+            }
+
+            int32_t alignedDx = meta.mouseDx;
+            int32_t alignedDy = meta.mouseDy;
+            if (rawInput && meta.prevBaseQpc > 0 && meta.currBaseQpc > meta.prevBaseQpc) {
+                const int64_t latTicks = MsToQpc(static_cast<double>(activeLatencyMs));
+                const MouseDelta d = rawInput->QueryDeltaBetween(
+                    meta.prevBaseQpc - latTicks,
+                    meta.currBaseQpc - latTicks);
+                alignedDx = d.dx;
+                alignedDy = d.dy;
+            }
+
             const auto* blocks = static_cast<const FlowBlockResult*>(mapped.pData);
             const float aspect = static_cast<float>(m_frameW) / static_cast<float>((std::max)(1u, m_frameH));
             calibrator.ProcessFlowSample(
                 blocks,
                 kFlowBlockCount,
-                meta.mouseDx,
-                meta.mouseDy,
+                alignedDx,
+                alignedDy,
                 cfg.horizontalFovDeg,
                 aspect,
                 kFlowW,
@@ -728,9 +758,10 @@ bool ReprojectionPipeline::PollOpticalFlowCalibration(
             if (outCompleted) {
                 outCompleted->prevBaseQpc = meta.prevBaseQpc;
                 outCompleted->currBaseQpc = meta.currBaseQpc;
-                outCompleted->mouseDx = meta.mouseDx;
-                outCompleted->mouseDy = meta.mouseDy;
+                outCompleted->mouseDx = alignedDx;
+                outCompleted->mouseDy = alignedDy;
                 outCompleted->frameDtSec = meta.frameDtSec;
+                outCompleted->wasMenuPaused = false;
                 outCompleted->calibration = calibrator.Report();
             }
             meta.active = false;
