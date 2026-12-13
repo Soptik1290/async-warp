@@ -25,3 +25,7 @@ imgui.ini
 bench_results/
 models/
 ort_depth_profile*.json
+nvngx_latewarp.dll
+nvngx_*.dll
+sl.*.dll
+ngx_logs/

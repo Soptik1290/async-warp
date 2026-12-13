@@ -3,6 +3,7 @@
 #include "core/Config.h"
 #include "depth/DepthEstimator.h"
 #include "input/RawInputManager.h"
+#include "latewarp/LatewarpBridge.h"
 #include "overlay/OverscanManager.h"
 #include "pipeline/GpuProfiler.h"
 #include "pipeline/SensitivityCalibrator.h"
@@ -54,6 +55,13 @@ public:
     bool ForceReloadShaders() { return m_shaderMgr.ForceReloadAll(); }
     uint32_t ShaderReloadCount() const noexcept { return m_shaderMgr.ReloadCount(); }
     const std::string& LastShaderError() const noexcept { return m_shaderMgr.LastError(); }
+
+    bool IsLatewarpReady() const noexcept { return m_latewarp.IsReady(); }
+    bool IsLatewarpDllPresent() const noexcept { return m_latewarp.IsDllPresent(); }
+    const std::string& LatewarpStatus() const noexcept { return m_latewarp.StatusText(); }
+    const std::string& LatewarpDllVersion() const noexcept { return m_latewarp.DllVersion(); }
+    float LastLatewarpGpuMs() const noexcept { return m_latewarp.LastGpuMs(); }
+    LatewarpBridge& Latewarp() noexcept { return m_latewarp; }
 
     bool EnsureFrameResources(uint32_t frameW, uint32_t frameH);
     bool EnsureHistoryResources(ID3D11DeviceContext* ctx, bool historyHalfRes);
@@ -321,6 +329,14 @@ private:
     bool m_depthValid = false;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_depthTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_depthTexSRV;
+
+    LatewarpBridge m_latewarp;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_cbLatewarpPrep;
+    bool m_newFramePendingForLatewarp = false;
+    uint64_t m_depthSeq = 0;
+    float m_lwGameYawRad = 0.0f;
+    float m_lwGamePitchRad = 0.0f;
+    Translation3D m_lwGamePos{};
 
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_linearClampSampler;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_rasterNoCull;

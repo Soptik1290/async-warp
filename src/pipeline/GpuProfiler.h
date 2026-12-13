@@ -14,6 +14,7 @@ struct GpuPassTimings {
     float historyCacheMs = 0.0f;
     float inpaintPullPushMs = 0.0f;
     float reprojectMs = 0.0f;
+    float latewarpMs = 0.0f;
     float totalWarpPassMs = 0.0f;
 };
 
@@ -39,6 +40,7 @@ public:
 
     // Non-blocking readback (D3D11_ASYNC_GETDATA_DONOTFLUSH)
     void CollectAvailableResults(ID3D11DeviceContext* ctx);
+    void SetLatewarpMs(float ms) noexcept { m_latest.latewarpMs = ms; }
 
     const GpuPassTimings& LatestTimings() const noexcept { return m_latest; }
 

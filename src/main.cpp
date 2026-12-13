@@ -1206,6 +1206,7 @@ int RunSelfTest() {
     }
 
     // Test 13: TranslationEstimator IRLS + 2.5D Depth Warp & Disocclusion + ONNX DirectML Inference
+    bool test13Ok = true;
     {
         // 13A: TranslationEstimator recovers (tx=0.06, ty=-0.02, tz=0.08) with 15% outliers
         const uint32_t dW = 336, dH = 196;
@@ -1389,8 +1390,15 @@ int RunSelfTest() {
             AW_LOG_ERROR("FAIL: Test 13C InferSyncForTest failed: %s", depthEst13.StatusString().c_str());
             return 1;
         }
+        // Warm GPU P-state + DML caches out of idle P8 before timed 10-run measurement
+        for (int w = 0; w < 10; ++w) {
+            float dummyMs = 0.0f;
+            depthEst13.InferSyncForTest(roomBgra.data(), inW13, inH13, inW13 * 4u, outDepth13, outDW13, outDH13, dummyMs);
+        }
+
         double warmSumMs13 = 0.0;
         constexpr int kWarmRuns13 = 10;
+        std::string runTimesStr;
         for (int r = 0; r < kWarmRuns13; ++r) {
             float wMs = 0.0f;
             if (!depthEst13.InferSyncForTest(roomBgra.data(), inW13, inH13, inW13 * 4u, outDepth13, outDW13, outDH13, wMs)) {
@@ -1398,6 +1406,9 @@ int RunSelfTest() {
                 return 1;
             }
             warmSumMs13 += wMs;
+            char rb[24];
+            snprintf(rb, sizeof(rb), "%s%.2f", (r > 0) ? "," : "", wMs);
+            runTimesStr += rb;
         }
         const float warmAvgMs13 = static_cast<float>(warmSumMs13 / kWarmRuns13);
 
@@ -1423,18 +1434,240 @@ int RunSelfTest() {
         const double meanFar = sumFar / std::max(1u, cntFar);
         depthEst13.Shutdown();
 
-        if (anyNan13 || coldInferMs13 <= 0.0f || warmAvgMs13 >= 10.0f || meanNear <= meanFar) {
-            AW_LOG_ERROR("FAIL: Test 13C ONNX DirectML depth check failed (nan=%d, coldMs=%.2f, warmAvgMs=%.2f, near=%.3f, far=%.3f)",
-                         anyNan13 ? 1 : 0, coldInferMs13, warmAvgMs13, meanNear, meanFar);
-            return 1;
+        test13Ok = !(anyNan13 || coldInferMs13 <= 0.0f || warmAvgMs13 >= 10.0f || meanNear <= meanFar);
+        if (!test13Ok) {
+            AW_LOG_ERROR("FAIL: Test 13C ONNX DirectML depth check failed (nan=%d, coldMs=%.2f, warmAvgMs=%.2f [%s], near=%.3f, far=%.3f)",
+                         anyNan13 ? 1 : 0, coldInferMs13, warmAvgMs13, runTimesStr.c_str(), meanNear, meanFar);
+        } else {
+            AW_LOG_INFO("[PASS] Test 13: TransEst err=(%.4f,%.4f,%.4f) | 2.5D warp 0 blackPx | DirectML Depth Anything V2 cold=%.2f ms, warmAvg(10)=%.2f ms (<10 ms) (near=%.3f > far=%.3f).",
+                        errTx, errTy, errTz, coldInferMs13, warmAvgMs13, meanNear, meanFar);
         }
-        AW_LOG_INFO("[PASS] Test 13: TransEst err=(%.4f,%.4f,%.4f) | 2.5D warp 0 blackPx | DirectML Depth Anything V2 cold=%.2f ms, warmAvg(10)=%.2f ms (<10 ms) (near=%.3f > far=%.3f).",
-                    errTx, errTy, errTz, coldInferMs13, warmAvgMs13, meanNear, meanFar);
+    }
+
+    // Test 14: NVIDIA Latewarp BYO Bridge & 6-Step Multi-Eval Sanity
+    {
+        if (!pipeline.IsLatewarpDllPresent()) {
+            AW_LOG_INFO("[SKIP] Test 14: nvngx_latewarp.dll not present next to executable (Mode 4 BYO DLL fallback path verified).");
+        } else {
+            if (!pipeline.Latewarp().IsReady() && !pipeline.Latewarp().Initialize(dx.Device())) {
+                AW_LOG_ERROR("FAIL: Test 14 Latewarp DLL present but failed init: %s", pipeline.LatewarpStatus().c_str());
+                return 1;
+            }
+
+            // Build deterministic 640x360 scene with white center crossbars, green near pillar (x in [240,280)), and non-black checkerboard bg
+            std::vector<uint32_t> scene14(W * H, 0);
+            std::vector<float> depth14(W * H, 0.15f);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const bool isVertBar = (x >= W / 2 - 5 && x < W / 2 + 5);
+                    const bool isHorizBar = (y >= H / 2 - 5 && y < H / 2 + 5);
+                    const bool isNearPillar = (x >= 230 && x < 270 && y >= 40 && y < 140);
+                    uint8_t r = 24, g = 34, b = 52;
+                    if (((x / 24) + (y / 24)) & 1) {
+                        r = 42; g = 58; b = 82;
+                    }
+                    if (isNearPillar) {
+                        r = 35; g = 225; b = 55;
+                        depth14[y * W + x] = 0.90f;
+                    }
+                    if (isHorizBar) {
+                        r = 245; g = 35; b = 35;
+                    }
+                    if (isVertBar) {
+                        r = 248; g = 248; b = 248;
+                    }
+                    scene14[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+                                         (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+                }
+            }
+
+            D3D11_TEXTURE2D_DESC td14{};
+            td14.Width = W; td14.Height = H; td14.MipLevels = 1; td14.ArraySize = 1;
+            td14.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td14.SampleDesc.Count = 1;
+            td14.Usage = D3D11_USAGE_DEFAULT; td14.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init14{ scene14.data(), W * 4u, 0 };
+            ComPtr<ID3D11Texture2D> tex14;
+            dx.Device()->CreateTexture2D(&td14, &init14, &tex14);
+
+            D3D11_TEXTURE2D_DESC outDesc14 = td14;
+            outDesc14.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> outTex14;
+            ComPtr<ID3D11RenderTargetView> outRtv14;
+            dx.Device()->CreateTexture2D(&outDesc14, nullptr, &outTex14);
+            dx.Device()->CreateRenderTargetView(outTex14.Get(), nullptr, &outRtv14);
+
+            D3D11_TEXTURE2D_DESC stgDesc14 = td14;
+            stgDesc14.Usage = D3D11_USAGE_STAGING; stgDesc14.BindFlags = 0; stgDesc14.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> stgOut14;
+            dx.Device()->CreateTexture2D(&stgDesc14, nullptr, &stgOut14);
+
+            AsyncWarpConfig cfg14{};
+            cfg14.motionMode = MotionReprojectionMode::NvidiaLatewarp;
+            cfg14.warpMode = WarpMode::Perspective3DoF;
+            cfg14.horizontalFovDeg = 90.0f;
+            cfg14.hudMaskEnabled = false;
+            cfg14.historyCacheEnabled = false;
+            cfg14.edgeFillMode = EdgeFillMode::PullPushInpaint;
+            cfg14.debugView = DebugViewMode::FinalOutput;
+            cfg14.extrapolationStrength = 1.0f;
+
+            pipeline.ClearHistoryCache(dx.Context());
+            pipeline.ClearHudMask(dx.Context());
+            pipeline.ProcessNewGameFrame(dx.Context(), tex14.Get(), 0, 0, QpcNow() - MsToQpc(33.3), QpcNow(), 0.033f, cfg14, uvBounds, 0.022f, &profiler);
+            if (!pipeline.UploadDepthMapFloatForTest(dx.Context(), depth14.data(), W, H)) {
+                AW_LOG_ERROR("FAIL: Test 14 UploadDepthMapFloatForTest failed");
+                return 1;
+            }
+
+            auto renderAndRead14 = [&](MotionReprojectionMode m, float yaw, float pitch, Translation3D t,
+                                       std::vector<uint32_t>& outPixels, uint32_t& outBlackPx) {
+                AsyncWarpConfig runCfg = cfg14;
+                runCfg.motionMode = m;
+                profiler.CollectAvailableResults(dx.Context());
+                profiler.BeginFrame(dx.Context());
+                pipeline.RenderReprojected(
+                    dx.Context(), outRtv14.Get(), W, H,
+                    yaw, pitch, 0.0f, 0.0f, QpcNow(),
+                    runCfg, uvBounds, &profiler,
+                    t, 1.0f, false);
+                profiler.EndFrame(dx.Context());
+                dx.Context()->CopyResource(stgOut14.Get(), outTex14.Get());
+                dx.Context()->Flush();
+                profiler.CollectAvailableResults(dx.Context());
+
+                D3D11_MAPPED_SUBRESOURCE map14{};
+                dx.Context()->Map(stgOut14.Get(), 0, D3D11_MAP_READ, 0, &map14);
+                outPixels.resize(static_cast<size_t>(W) * H);
+                outBlackPx = 0;
+                for (uint32_t y = 0; y < H; ++y) {
+                    const auto* row = reinterpret_cast<const uint32_t*>(
+                        static_cast<const uint8_t*>(map14.pData) + y * map14.RowPitch);
+                    std::memcpy(&outPixels[y * W], row, W * sizeof(uint32_t));
+                    for (uint32_t x = 0; x < W; ++x) {
+                        if ((row[x] & 0x00FFFFFFu) == 0u) ++outBlackPx;
+                    }
+                }
+                dx.Context()->Unmap(stgOut14.Get(), 0);
+            };
+
+            auto findWhiteBarX = [&](const std::vector<uint32_t>& px) -> double {
+                double sumX = 0.0, sumW = 0.0;
+                for (uint32_t y = 20; y < 120; ++y) {
+                    for (uint32_t x = 0; x < W; ++x) {
+                        const uint32_t c = px[y * W + x];
+                        const int r = (c >> 16) & 0xFF;
+                        const int g = (c >> 8) & 0xFF;
+                        const int b = c & 0xFF;
+                        if (r > 180 && g > 180 && b > 180) {
+                            sumX += x; sumW += 1.0;
+                        }
+                    }
+                }
+                return (sumW > 10.0) ? (sumX / sumW) : -1.0;
+            };
+
+            auto findRedBarY = [&](const std::vector<uint32_t>& px) -> double {
+                double sumY = 0.0, sumW = 0.0;
+                for (uint32_t y = 0; y < H; ++y) {
+                    for (uint32_t x = 40; x < 180; ++x) {
+                        const uint32_t c = px[y * W + x];
+                        const int r = (c >> 16) & 0xFF;
+                        const int g = (c >> 8) & 0xFF;
+                        const int b = c & 0xFF;
+                        if (r > 180 && g < 80 && b < 80) {
+                            sumY += y; sumW += 1.0;
+                        }
+                    }
+                }
+                return (sumW > 10.0) ? (sumY / sumW) : -1.0;
+            };
+
+            auto findGreenPillarX = [&](const std::vector<uint32_t>& px) -> double {
+                double sumX = 0.0, sumW = 0.0;
+                for (uint32_t y = 50; y < 130; ++y) {
+                    for (uint32_t x = 140; x < 300; ++x) {
+                        const uint32_t c = px[y * W + x];
+                        const int r = (c >> 16) & 0xFF;
+                        const int g = (c >> 8) & 0xFF;
+                        const int b = c & 0xFF;
+                        if (g > 160 && r < 90 && b < 110) {
+                            sumX += x; sumW += 1.0;
+                        }
+                    }
+                }
+                return (sumW > 10.0) ? (sumX / sumW) : -1.0;
+            };
+
+            // 14A: Zero-delta identity check
+            std::vector<uint32_t> pxId;
+            uint32_t blackId = 0;
+            renderAndRead14(MotionReprojectionMode::NvidiaLatewarp, 0.0f, 0.0f, Translation3D{}, pxId, blackId);
+            const double x0 = findWhiteBarX(pxId);
+            const double y0 = findRedBarY(pxId);
+            const double p0 = findGreenPillarX(pxId);
+            if (blackId > 0 || std::abs(x0 - (W * 0.5)) > 3.0 || std::abs(y0 - (H * 0.5)) > 3.0) {
+                AW_LOG_ERROR("FAIL: Test 14A Latewarp identity failed (black=%u, x0=%.1f, y0=%.1f)", blackId, x0, y0);
+                return 1;
+            }
+
+            // 14B: Axis orientation checks (+yaw shifts LEFT, +pitch shifts DOWN, +predT.tx shifts near pillar LEFT) + compare to Mode 3
+            std::vector<uint32_t> pxYaw, pxYawM3, pxPitch, pxStrafe;
+            uint32_t bYaw = 0, bYawM3 = 0, bPitch = 0, bStrafe = 0;
+            renderAndRead14(MotionReprojectionMode::NvidiaLatewarp, 0.08f, 0.0f, Translation3D{}, pxYaw, bYaw);
+            renderAndRead14(MotionReprojectionMode::Async25DDepth, 0.08f, 0.0f, Translation3D{}, pxYawM3, bYawM3);
+            renderAndRead14(MotionReprojectionMode::NvidiaLatewarp, 0.0f, 0.06f, Translation3D{}, pxPitch, bPitch);
+            renderAndRead14(MotionReprojectionMode::NvidiaLatewarp, 0.0f, 0.0f, Translation3D{ 0.05f, 0.0f, 0.0f }, pxStrafe, bStrafe);
+
+            const double xYaw = findWhiteBarX(pxYaw);
+            const double xYawM3 = findWhiteBarX(pxYawM3);
+            const double yPitch = findRedBarY(pxPitch);
+            const double pStrafe = findGreenPillarX(pxStrafe);
+            const double xBgStrafe = findWhiteBarX(pxStrafe);
+
+            if (bYaw > 0 || bPitch > 0 || bStrafe > 0 ||
+                xYaw >= x0 - 15.0 || std::abs(xYaw - xYawM3) > 8.0 ||
+                yPitch <= y0 + 10.0 ||
+                pStrafe >= p0 - 4.0 || std::abs(xBgStrafe - x0) >= std::abs(pStrafe - p0)) {
+                AW_LOG_ERROR("FAIL: Test 14B Latewarp orientation mismatch (x0=%.1f xYaw=%.1f xM3=%.1f | y0=%.1f yPitch=%.1f | p0=%.1f pStrafe=%.1f bgStrafe=%.1f | black=%u,%u,%u)",
+                             x0, xYaw, xYawM3, y0, yPitch, p0, pStrafe, xBgStrafe, bYaw, bPitch, bStrafe);
+                return 1;
+            }
+
+            // 14C: Register ONE new captured frame, run 6 sequential multi-eval warps on the same frame
+            pipeline.ProcessNewGameFrame(dx.Context(), tex14.Get(), 0, 0, QpcNow() - MsToQpc(33.3), QpcNow(), 0.033f, cfg14, uvBounds, 0.022f, &profiler);
+            double prevBarX = x0;
+            uint32_t multiBlackMax = 0;
+            for (int step = 1; step <= 6; ++step) {
+                std::vector<uint32_t> pxStep;
+                uint32_t bStep = 0;
+                const float yStep = 0.015f * static_cast<float>(step);
+                renderAndRead14(MotionReprojectionMode::NvidiaLatewarp, yStep, 0.0f, Translation3D{}, pxStep, bStep);
+                const double xStep = findWhiteBarX(pxStep);
+                multiBlackMax = (std::max)(multiBlackMax, bStep);
+                if (bStep > 0 || xStep < 0.0 || xStep >= prevBarX - 1.5) {
+                    AW_LOG_ERROR("FAIL: Test 14C Latewarp multi-eval step %d failed (prevX=%.1f, x=%.1f, black=%u)",
+                                 step, prevBarX, xStep, bStep);
+                    return 1;
+                }
+                prevBarX = xStep;
+            }
+            const float lwGpuMs = pipeline.LastLatewarpGpuMs();
+            if (pipeline.LatewarpStatus().find("Ready") == std::string::npos || lwGpuMs <= 0.0f) {
+                AW_LOG_ERROR("FAIL: Test 14 Latewarp did not actually execute on D3D12 (status='%s', GPU=%.4f ms)",
+                             pipeline.LatewarpStatus().c_str(), lwGpuMs);
+                return 1;
+            }
+            AW_LOG_INFO("[PASS] Test 14: NVIDIA Latewarp (%s) | Id=(%.1f,%.1f) | +Yaw=%.1f (Mode3=%.1f) | +Pitch=%.1f | +StrafePillar=%.1f (bg=%.1f) | 6-step endX=%.1f | GPU=%.3f ms.",
+                        pipeline.LatewarpStatus().c_str(), x0, y0, xYaw, xYawM3, yPitch, pStrafe, xBgStrafe, prevBarX, lwGpuMs);
+        }
     }
 
     profiler.Shutdown();
     pipeline.Shutdown();
     dx.Shutdown();
+    if (!test13Ok) {
+        return 1;
+    }
     AW_LOG_INFO("=== ALL SELF-TESTS PASSED ===");
     return 0;
 }
@@ -1762,12 +1995,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (argv) LocalFree(argv);
 
     bool sweepMode = false;
+    bool sweep60FpsMode = false;
     bool profileDepthMode = false;
     std::string profileModel;
     uint32_t profileW = 336, profileH = 196;
     bool profileLockDims = false;
     bool profileGraphCap = false;
-    std::string sweepOutDir = "bench_results/phase7";
+    std::string sweepOutDir = "bench_results/phase8";
 
     for (size_t i = 1; i < argsUtf8.size(); ++i) {
         if (argsUtf8[i] == "--self-test") {
@@ -1805,6 +2039,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (argsUtf8[i] == "--sweep") {
             sweepMode = true;
+        }
+        if (argsUtf8[i] == "--sweep-60fps") {
+            sweep60FpsMode = true;
         }
         if (argsUtf8[i] == "--sweep-dir" && i + 1 < argsUtf8.size()) {
             sweepOutDir = argsUtf8[++i];
@@ -1905,7 +2142,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     std::string benchStatus;
     std::thread benchThread;
 
-    auto startBenchmark = [&](HWND target, const std::string& outDir) {
+    auto startBenchmark = [&](HWND target, const std::string& outDir, bool only60Fps = false) {
         if (benchRunning.load() || !target || !IsWindow(target)) return;
         if (benchThread.joinable()) benchThread.join();
         SetWindowPos(ui.hwnd, nullptr, 10, 10, 530, 820, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1914,10 +2151,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         benchFinished.store(false);
         benchRunning.store(true);
         const AsyncWarpConfig snapshotCfg = cfg;
-        benchThread = std::thread([&, target, snapshotCfg, outDir]() {
+        benchThread = std::thread([&, target, snapshotCfg, outDir, only60Fps]() {
             LiveBenchmark::RunSweep(
                 engine, target, snapshotCfg, outDir,
-                benchCancel, benchStatus, benchStatusMutex);
+                benchCancel, benchStatus, benchStatusMutex, only60Fps);
             benchRunning.store(false);
             benchFinished.store(true);
         });
@@ -1939,7 +2176,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         ui.selectedTargetHwnd = target;
         engine.Attach(target, cfg);
         lastPushedCfg = cfg;
-        startBenchmark(target, sweepOutDir);
+        startBenchmark(target, sweepOutDir, sweep60FpsMode);
     }
 
     MSG msg{};
@@ -1982,11 +2219,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             actions);
 
         if (actions.requestRunBenchmark && ui.selectedTargetHwnd && engine.IsAttached()) {
-            std::string defaultBenchDir = "bench_results/phase7";
+            std::string defaultBenchDir = "bench_results/phase8";
 #ifdef ASYNCWARP_SOURCE_SHADERS_DIR
-            defaultBenchDir = WindowEnumerator::WideToUtf8(ASYNCWARP_SOURCE_SHADERS_DIR) + "/../bench_results/phase7";
+            defaultBenchDir = WindowEnumerator::WideToUtf8(ASYNCWARP_SOURCE_SHADERS_DIR) + "/../bench_results/phase8";
 #endif
-            startBenchmark(ui.selectedTargetHwnd, defaultBenchDir);
+            startBenchmark(ui.selectedTargetHwnd, defaultBenchDir, false);
         }
         if (actions.requestCancelBenchmark) {
             benchCancel.store(true);

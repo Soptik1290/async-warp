@@ -18,7 +18,8 @@ constexpr const wchar_t* kShaderFiles[] = {
     L"DenseResidualFlow.hlsl",
     L"HudMask.hlsl",
     L"HistoryRing.hlsl",
-    L"InpaintPullPush.hlsl"
+    L"InpaintPullPush.hlsl",
+    L"LatewarpInterop.hlsl"
 };
 
 bool CompileShaderBlob(
@@ -171,6 +172,7 @@ bool ShaderManager::CompileAll(CompiledShaders& outShaders, std::string& outErro
     auto pHud = m_shadersDir + L"\\HudMask.hlsl";
     auto pRing = m_shadersDir + L"\\HistoryRing.hlsl";
     auto pInpaint = m_shadersDir + L"\\InpaintPullPush.hlsl";
+    auto pLatewarp = m_shadersDir + L"\\LatewarpInterop.hlsl";
 
     Microsoft::WRL::ComPtr<ID3DBlob> blob;
 
@@ -265,6 +267,13 @@ bool ShaderManager::CompileAll(CompiledShaders& outShaders, std::string& outErro
     if (!compileCS("CSFilterDenseFlow", outShaders.csFilterDenseFlow)) return false;
     if (!compileCS("CSSampleFlowGrid", outShaders.csSampleFlowGrid)) return false;
     if (!compileCS("CSDownscaleColorForDepth", outShaders.csDownscaleColorForDepth)) return false;
+
+    // 10. NVIDIA Latewarp D3D11->D3D12 input preparation shader
+    if (!CompileShaderBlob(pLatewarp, "CSPrepareLatewarpInputs", "cs_5_0", blob, outError)) return false;
+    if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outShaders.csPrepareLatewarpInputs))) {
+        outError = "CreateComputeShader(CSPrepareLatewarpInputs) failed";
+        return false;
+    }
 
     return true;
 }

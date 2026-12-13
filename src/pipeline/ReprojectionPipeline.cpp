@@ -111,7 +111,7 @@ struct alignas(16) CBReproject {
     int32_t depthValid;
 
     float predT[3];
-    float padP7;
+    int32_t latewarpActive;
 
     float historySlots[6][4];
     float historyTrans[6][4];
@@ -179,8 +179,8 @@ void UnbindComputeSlots(ID3D11DeviceContext* ctx) {
 }
 
 void UnbindPixelSrvs(ID3D11DeviceContext* ctx) {
-    ID3D11ShaderResourceView* nullSrvs[8] = {};
-    ctx->PSSetShaderResources(0, 8, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[9] = {};
+    ctx->PSSetShaderResources(0, 9, nullSrvs);
 }
 
 } // namespace
@@ -202,10 +202,14 @@ bool ReprojectionPipeline::Initialize(ID3D11Device* device) {
         return false;
     }
 
+    // Probe BYO DLL presence cleanly without creating a D3D12 device until Mode 4 is selected
+    m_latewarp.ProbeDllAvailability();
     return true;
 }
 
 void ReprojectionPipeline::Shutdown() {
+    m_latewarp.Shutdown();
+    m_cbLatewarpPrep.Reset();
     ClearAllState();
     ClearOutputState();
 
@@ -289,6 +293,10 @@ void ReprojectionPipeline::ClearAllState() {
     m_histH = 0;
     m_hasCurrFrame = false;
     m_hasPrevFrame = false;
+    m_newFramePendingForLatewarp = false;
+    m_lwGameYawRad = 0.0f;
+    m_lwGamePitchRad = 0.0f;
+    m_lwGamePos = Translation3D{};
     for (auto& m : m_pendingFlowMeta) m.active = false;
 }
 
@@ -317,6 +325,7 @@ bool ReprojectionPipeline::CreateStaticResources() {
     if (!CreateConstBuffer(m_device, sizeof(CBHistoryRing), m_cbHistoryRing)) return false;
     if (!CreateConstBuffer(m_device, sizeof(CBInpaint), m_cbInpaint)) return false;
     if (!CreateConstBuffer(m_device, sizeof(CBReproject), m_cbReproject)) return false;
+    if (!CreateConstBuffer(m_device, 48, m_cbLatewarpPrep)) return false;
 
     // Luma 160x90 buffers
     if (!CreateTex2DSrvUav(m_device, kFlowW, kFlowH, DXGI_FORMAT_R32_FLOAT, true,
@@ -563,6 +572,11 @@ void ReprojectionPipeline::ClearHistoryCache(ID3D11DeviceContext* ctx) {
     if (m_historyRingUAV) ctx->ClearUnorderedAccessViewFloat(m_historyRingUAV.Get(), zeros);
     for (auto& s : m_ringSlots) s = HistorySlotMeta{};
     m_ringWriteIdx = 0;
+    m_lwGameYawRad = 0.0f;
+    m_lwGamePitchRad = 0.0f;
+    m_lwGamePos = Translation3D{};
+    m_newFramePendingForLatewarp = true;
+    m_latewarp.ResetHistory();
 }
 
 void ReprojectionPipeline::ProcessNewGameFrame(
@@ -664,6 +678,11 @@ void ReprojectionPipeline::ProcessNewGameFrame(
 
     ctx->CopyResource(m_frameCurr.Get(), newlyAcquiredTex);
     m_hasCurrFrame = true;
+    m_newFramePendingForLatewarp = true;
+    if (m_hasPrevFrame && !wasMenuPaused) {
+        m_lwGameYawRad += frameDeltaYaw;
+        m_lwGamePitchRad = std::clamp(m_lwGamePitchRad + frameDeltaPitch, -1.45f, 1.45f);
+    }
 
     if (!sh.csDownscaleLuma || !sh.csSparseBlockMatch ||
         !sh.csUpdateHudMask || !sh.csHudFillH || !sh.csHudFillV || !sh.csDilateFeatherHudMask) {
@@ -1142,6 +1161,7 @@ bool ReprojectionPipeline::UploadDepthMapR16F(ID3D11DeviceContext* ctx, const ui
     }
     ctx->UpdateSubresource(m_depthTex.Get(), 0, nullptr, dataR16F, w * sizeof(uint16_t), 0);
     m_depthValid = true;
+    ++m_depthSeq;
     return true;
 }
 
@@ -1160,9 +1180,13 @@ void ReprojectionPipeline::ClearDepthState() {
     m_depthTexW = 0;
     m_depthTexH = 0;
     m_depthValid = false;
+    ++m_depthSeq;
 }
 
 void ReprojectionPipeline::NotifyHistoryStepTranslation(const Translation3D& frameT, float medFlowUvX, float medFlowUvY) {
+    m_lwGamePos.tx += frameT.tx;
+    m_lwGamePos.ty += frameT.ty;
+    m_lwGamePos.tz += frameT.tz;
     for (auto& s : m_ringSlots) {
         if (s.valid) {
             s.cumTxFromCurr += frameT.tx;
@@ -1202,13 +1226,64 @@ void ReprojectionPipeline::RenderReprojected(
     const auto& sh = m_shaderMgr.Shaders();
     if (!sh.vsFullscreen || !sh.psReproject) return;
 
-    const bool usePullPush = (cfg.edgeFillMode == EdgeFillMode::PullPushInpaint) &&
+    const bool wantsLatewarp = (cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp) &&
+                             (cfg.warpMode != WarpMode::Off) &&
+                             (cfg.debugView == DebugViewMode::FinalOutput ||
+                              cfg.debugView == DebugViewMode::ABSplitScreen);
+
+    bool latewarpUsed = false;
+    if (wantsLatewarp && sh.csPrepareLatewarpInputs) {
+        if (!m_latewarp.IsReady() && m_latewarp.IsDllPresent() && m_latewarp.StatusText().find("standby") != std::string::npos) {
+            m_latewarp.Initialize(m_device);
+        }
+    }
+    if (wantsLatewarp && sh.csPrepareLatewarpInputs && m_latewarp.IsReady() && m_latewarp.EnsureResources(outW, outH)) {
+        const float uvMinArr[2] = { uvBounds.uMin, uvBounds.vMin };
+        const float uvMaxArr[2] = { uvBounds.uMax, uvBounds.vMax };
+        bool ranThisCall = false;
+        if (m_latewarp.Evaluate(
+                ctx,
+                sh.csPrepareLatewarpInputs.Get(),
+                m_cbLatewarpPrep.Get(),
+                m_linearClampSampler.Get(),
+                m_frameCurrSRV.Get(),
+                m_hudMaskFinalSRV.Get(),
+                m_depthTexSRV.Get(),
+                uvMinArr,
+                uvMaxArr,
+                m_depthValid,
+                cfg.hudMaskEnabled,
+                cfg.hudMaskThreshold,
+                m_newFramePendingForLatewarp,
+                m_depthSeq,
+                m_lwGameYawRad,
+                m_lwGamePitchRad,
+                m_lwGamePos,
+                deltaYawRad,
+                deltaPitchRad,
+                predT,
+                cfg.horizontalFovDeg,
+                ranThisCall) &&
+            ranThisCall &&
+            m_latewarp.OutputSRV() != nullptr) {
+            m_newFramePendingForLatewarp = false;
+            latewarpUsed = true;
+            if (profiler) {
+                profiler->SetLatewarpMs(m_latewarp.LastGpuMs());
+            }
+        }
+    } else if (profiler) {
+        profiler->SetLatewarpMs(0.0f);
+    }
+
+    if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::Reproject);
+
+    const bool usePullPush = !latewarpUsed &&
+                             (cfg.edgeFillMode == EdgeFillMode::PullPushInpaint) &&
                              (cfg.debugView == DebugViewMode::FinalOutput ||
                               cfg.debugView == DebugViewMode::ABSplitScreen) &&
                              sh.psCompositeFinal && sh.csPullDown && sh.csPushUp &&
                              EnsureOutputResources(outW, outH);
-
-    if (profiler) profiler->BeginPass(ctx, GpuProfiler::Pass::Reproject);
 
     const float aspect = static_cast<float>(outW) / static_cast<float>((std::max)(1u, outH));
     const float tanHalfFovX = std::tan(0.5f * cfg.horizontalFovDeg * kDegToRad);
@@ -1246,13 +1321,17 @@ void ReprojectionPipeline::RenderReprojected(
     cb.residualStrafeUV[1] = residualStrafeUvY;
     cb.pullPushPass = usePullPush ? 1 : 0;
 
-    cb.motionMode = static_cast<int32_t>(cfg.motionMode);
+    cb.motionMode = static_cast<int32_t>(
+        (cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp && !latewarpUsed)
+            ? MotionReprojectionMode::Async25DDepth
+            : cfg.motionMode);
     cb.extrapFactor = extrapFactor;
     cb.disocclusionThresh = cfg.disocclusionThreshold;
     cb.depthValid = m_depthValid ? 1 : 0;
     cb.predT[0] = predT.tx;
     cb.predT[1] = predT.ty;
     cb.predT[2] = predT.tz;
+    cb.latewarpActive = latewarpUsed ? 1 : 0;
 
     // WASD-adaptive History TTL: in Pure 3DoF mode during WASD movement, trim TTL to 65 ms so stale frames do not ghost pillars
     const float effectiveTtlMs = (cfg.motionMode == MotionReprojectionMode::Pure3DoF && wasdActive)
@@ -1305,14 +1384,15 @@ void ReprojectionPipeline::RenderReprojected(
         nullptr,
         nullptr,
         m_denseFlowFilteredSRV.Get(),
-        m_depthTexSRV.Get()
+        m_depthTexSRV.Get(),
+        latewarpUsed ? m_latewarp.OutputSRV() : nullptr
     };
 
     ctx->VSSetShader(sh.vsFullscreen.Get(), nullptr, 0);
     ctx->PSSetShader(sh.psReproject.Get(), nullptr, 0);
     ctx->PSSetConstantBuffers(0, 1, cbs);
     ctx->PSSetSamplers(0, 1, samps);
-    ctx->PSSetShaderResources(0, 8, srvs);
+    ctx->PSSetShaderResources(0, 9, srvs);
 
     if (!usePullPush) {
         ctx->OMSetRenderTargets(1, &targetRtv, nullptr);

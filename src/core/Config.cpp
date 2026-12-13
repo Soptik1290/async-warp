@@ -126,7 +126,7 @@ bool ConfigStore::DeserializeJson(const std::string& json, AsyncWarpConfig& outC
     AsyncWarpConfig c = outCfg;
 
     int motionModeInt = static_cast<int>(c.motionMode);
-    ParseInt(json, "motionMode", motionModeInt, 0, 2);
+    ParseInt(json, "motionMode", motionModeInt, 0, 3);
     c.motionMode = static_cast<MotionReprojectionMode>(motionModeInt);
 
     int warpModeInt = static_cast<int>(c.warpMode);

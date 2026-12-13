@@ -31,6 +31,8 @@ struct CompiledShaders {
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csPullDown;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csPushUp;
+
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csPrepareLatewarpInputs;
 };
 
 class ShaderManager {

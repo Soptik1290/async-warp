@@ -139,6 +139,7 @@ const char* MotionModeStr(MotionReprojectionMode mm) {
     case MotionReprojectionMode::Pure3DoF: return "Pure3DoF_WASDGuard";
     case MotionReprojectionMode::DenseResidualFlow: return "DenseResidualFlow";
     case MotionReprojectionMode::Async25DDepth: return "Async25D_AIDepth";
+    case MotionReprojectionMode::NvidiaLatewarp: return "NvidiaLatewarp_BYO";
     default: return "Unknown";
     }
 }
@@ -224,7 +225,27 @@ std::vector<SweepPreset> LiveBenchmark::BuildDefaultSweepMatrix(const AsyncWarpC
         c.motionMode = MotionReprojectionMode::Async25DDepth;
         list.push_back({ "Mode3_Async25D_AIDepth", c });
     }
+    {
+        auto c = makeBase();
+        c.motionMode = MotionReprojectionMode::NvidiaLatewarp;
+        list.push_back({ "Mode4_NvidiaLatewarp_AIDepth", c });
+    }
 
+    return list;
+}
+
+std::vector<SweepPreset> LiveBenchmark::Build60FpsSweepMatrix(const AsyncWarpConfig& baseCfg) {
+    auto all = BuildDefaultSweepMatrix(baseCfg);
+    std::vector<SweepPreset> list;
+    for (auto& p : all) {
+        if (p.cfg.motionMode == MotionReprojectionMode::Async25DDepth) {
+            p.name = "Mode3_Async25D_AIDepth_60FPS";
+            list.push_back(std::move(p));
+        } else if (p.cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp) {
+            p.name = "Mode4_NvidiaLatewarp_AIDepth_60FPS";
+            list.push_back(std::move(p));
+        }
+    }
     return list;
 }
 
@@ -235,7 +256,8 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
     const std::string& outDir,
     const std::atomic<bool>& cancelFlag,
     std::string& outStatusMsg,
-    std::mutex& statusMutex) {
+    std::mutex& statusMutex,
+    bool only60FpsCompare) {
 
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
@@ -246,7 +268,7 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         hiResTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
 
-    const auto matrix = BuildDefaultSweepMatrix(baseCfg);
+    const auto matrix = only60FpsCompare ? Build60FpsSweepMatrix(baseCfg) : BuildDefaultSweepMatrix(baseCfg);
     std::vector<SweepRowResult> results;
     results.reserve(matrix.size());
 
@@ -273,13 +295,18 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         engine.ResetLatencyCalibration(8.0f);
         engine.RequestClearHudMask();
         engine.RequestClearHistoryCache();
-        if (preset.cfg.motionMode == MotionReprojectionMode::Async25DDepth) {
-            setStatus("Warming DirectML Depth model for " + preset.name + "...");
+        if (preset.cfg.motionMode == MotionReprojectionMode::Async25DDepth ||
+            preset.cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp) {
+            setStatus("Warming DirectML Depth / Latewarp for " + preset.name + "...");
             const int64_t waitStart = QpcNow();
-            while (QpcToSec(QpcNow() - waitStart) < 5.0 && !cancelFlag.load()) {
-                if (engine.GetTelemetry().depthReady) break;
+            while (QpcToSec(QpcNow() - waitStart) < 6.0 && !cancelFlag.load()) {
+                const auto tel = engine.GetTelemetry();
+                const bool lwOk = (preset.cfg.motionMode != MotionReprojectionMode::NvidiaLatewarp) ||
+                                  tel.latewarpReady || !tel.latewarpDllPresent;
+                if (tel.depthReady && lwOk) break;
                 Sleep(50);
             }
+            Sleep(350);
         }
         if (idx == 0) {
             const int64_t capWaitStart = QpcNow();
@@ -434,14 +461,15 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         row.gpuInpaintMs = benchStats.gpuInpaintAvgMs;
         row.gpuFlowMs = benchStats.gpuFlowAvgMs;
         row.gpuDenseFlowMs = benchStats.gpuDenseFlowAvgMs;
+        row.gpuLatewarpMs = benchStats.gpuLatewarpAvgMs;
         row.depthInferMs = benchStats.depthInferAvgMs;
         row.blackBorderPct = benchStats.blackBorderPct;
 
-        AW_LOG_INFO("[Bench] %s -> %.1f Hz (P01=%.1f), Deg=%.5f (%.1f%%), Lat=%.2f ms, RMS PhA=%.2f PhC=%.2f PhD=%.2f px, DenseFlow=%.3f ms, Depth=%.2f ms, Black=%.2f%%",
+        AW_LOG_INFO("[Bench] %s -> %.1f Hz (P01=%.1f), Deg=%.5f (%.1f%%), Lat=%.2f ms, RMS PhA=%.2f PhC=%.2f PhD=%.2f px, DenseFlow=%.3f ms, LW=%.3f ms, Depth=%.2f ms, Black=%.2f%%",
                     row.presetName.c_str(), row.overlayHzAvg, row.overlayHzP01,
                     row.calibDegPerCount, row.calibErrPct, row.autoLatencyMs,
                     row.snapErrPhaseARmsPx, row.snapErrPhaseCRmsPx, row.snapErrPhaseDRmsPx,
-                    row.gpuDenseFlowMs, row.depthInferMs, row.blackBorderPct);
+                    row.gpuDenseFlowMs, row.gpuLatewarpMs, row.depthInferMs, row.blackBorderPct);
 
         results.push_back(row);
     }
@@ -456,18 +484,18 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         csv << "ConfigPresetName,MotionMode,PresentMode,LateLatching,TimestampSource,SamplingFilter,HudMask,StrafeComp,EdgeFillMode,HorizontalFOV,"
                "OverlayHz_Avg,OverlayHz_P01,FrameTime_P99_ms,InputToScanoutAge_ms,LateLatchDelay_ms,"
                "CalibDegPerCount,CalibErr_Pct,AutoLatency_ms,SnapErr_Signed_px,SnapErr_RMS_px,SnapErr_PhaseA_RMS_px,SnapErr_PhaseC_RMS_px,SnapErr_PhaseD_RMS_px,Flow_AcceptRatio,"
-               "GPU_Warp_ms,GPU_Inpaint_ms,GPU_Flow_ms,GPU_DenseFlow_ms,DepthInfer_ms,BlackBorderPixels_Pct\n";
+               "GPU_Warp_ms,GPU_Inpaint_ms,GPU_Flow_ms,GPU_DenseFlow_ms,GPU_Latewarp_ms,DepthInfer_ms,BlackBorderPixels_Pct\n";
         for (const auto& r : results) {
             char line[1280];
             snprintf(line, sizeof(line),
-                     "%s,%s,%s,%d,%s,%s,%d,%.2f,%s,%.1f,%.2f,%.2f,%.3f,%.3f,%.3f,%.5f,%.2f,%.2f,%+.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f\n",
+                     "%s,%s,%s,%d,%s,%s,%d,%.2f,%s,%.1f,%.2f,%.2f,%.3f,%.3f,%.3f,%.5f,%.2f,%.2f,%+.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f\n",
                      r.presetName.c_str(), r.motionMode.c_str(), r.presentMode.c_str(), r.lateLatching ? 1 : 0,
                      r.timestampSource.c_str(), r.samplingFilter.c_str(), r.hudMask ? 1 : 0,
                      r.strafeComp, r.edgeFillMode.c_str(), r.horizontalFov,
                      r.overlayHzAvg, r.overlayHzP01, r.frameTimeP99Ms, r.inputToScanoutAgeMs, r.lateLatchDelayMs,
                      r.calibDegPerCount, r.calibErrPct, r.autoLatencyMs,
                      r.snapErrSignedPx, r.snapErrRmsPx, r.snapErrPhaseARmsPx, r.snapErrPhaseCRmsPx, r.snapErrPhaseDRmsPx, r.flowAcceptRatio,
-                     r.gpuWarpMs, r.gpuInpaintMs, r.gpuFlowMs, r.gpuDenseFlowMs, r.depthInferMs, r.blackBorderPct);
+                     r.gpuWarpMs, r.gpuInpaintMs, r.gpuFlowMs, r.gpuDenseFlowMs, r.gpuLatewarpMs, r.depthInferMs, r.blackBorderPct);
             csv << line;
         }
     }
@@ -508,6 +536,7 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
                << "      \"gpuInpaintMs\": " << r.gpuInpaintMs << ",\n"
                << "      \"gpuFlowMs\": " << r.gpuFlowMs << ",\n"
                << "      \"gpuDenseFlowMs\": " << r.gpuDenseFlowMs << ",\n"
+               << "      \"gpuLatewarpMs\": " << r.gpuLatewarpMs << ",\n"
                << "      \"depthInferMs\": " << r.depthInferMs << ",\n"
                << "      \"blackBorderPct\": " << r.blackBorderPct << "\n"
                << "    }" << ((i + 1 < results.size()) ? "," : "") << "\n";

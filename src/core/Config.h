@@ -14,7 +14,8 @@ enum class WarpMode : int {
 enum class MotionReprojectionMode : int {
     Pure3DoF = 0,
     DenseResidualFlow = 1,
-    Async25DDepth = 2
+    Async25DDepth = 2,
+    NvidiaLatewarp = 3
 };
 
 enum class EdgeFillMode : int {

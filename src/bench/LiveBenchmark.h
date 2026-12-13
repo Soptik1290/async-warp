@@ -47,6 +47,7 @@ struct SweepRowResult {
     float gpuInpaintMs = 0.0f;
     float gpuFlowMs = 0.0f;
     float gpuDenseFlowMs = 0.0f;
+    float gpuLatewarpMs = 0.0f;
     float depthInferMs = 0.0f;
     float blackBorderPct = 0.0f;
 };
@@ -57,6 +58,7 @@ public:
     static constexpr float kTestSceneGroundTruthFovDeg = 90.0f;
 
     static std::vector<SweepPreset> BuildDefaultSweepMatrix(const AsyncWarpConfig& baseCfg);
+    static std::vector<SweepPreset> Build60FpsSweepMatrix(const AsyncWarpConfig& baseCfg);
 
     static std::vector<SweepRowResult> RunSweep(
         ReprojectionEngine& engine,
@@ -65,7 +67,8 @@ public:
         const std::string& outDir,
         const std::atomic<bool>& cancelFlag,
         std::string& outStatusMsg,
-        std::mutex& statusMutex);
+        std::mutex& statusMutex,
+        bool only60FpsCompare = false);
 };
 
 } // namespace asyncwarp

@@ -100,6 +100,7 @@ add_executable(AsyncWarp WIN32
     src/pipeline/ReprojectionPipeline.cpp
     src/pipeline/ReprojectionEngine.cpp
     src/depth/DepthEstimator.cpp
+    src/latewarp/LatewarpBridge.cpp
     src/ui/ControlPanel.cpp
     src/bench/LiveBenchmark.cpp
 )
@@ -134,6 +135,7 @@ endif()
 target_link_libraries(AsyncWarp PRIVATE
     imgui
     d3d11
+    d3d12
     dxgi
     d3dcompiler
     dwmapi
@@ -145,6 +147,7 @@ target_link_libraries(AsyncWarp PRIVATE
     ole32
     winmm
     windowscodecs
+    version
 )
 
 asyncwarp_apply_common_options(AsyncWarp)

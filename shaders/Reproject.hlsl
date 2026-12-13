@@ -44,7 +44,7 @@ cbuffer ReprojectCB : register(b0)
     int    depthValid;        // 1 when AI/synthetic depth texture is populated
 
     float3 predT;             // extrapolated camera translation (tx, ty, tz) in NDC-normalized units
-    float  padP7;
+    int    latewarpActive;    // 1 when gLatewarpOut (t8) already holds NVIDIA Latewarp output
 
     // Each slot: x = deltaYawFromCurrToSlot, y = deltaPitchFromCurrToSlot, z = sliceIndex, w = validFlag (>0.5)
     float4 historySlots[6];
@@ -69,6 +69,7 @@ Texture2D<float4>           gWarpedTex    : register(t4);
 Texture2D<float4>           gInpaintTex   : register(t5);
 Texture2D<float4>           gDenseFlowTex : register(t6);
 Texture2D<float>            gDepthTex     : register(t7);
+Texture2D<float4>           gLatewarpOut  : register(t8);
 SamplerState                gLinearClamp  : register(s0);
 
 struct VSOut
@@ -637,6 +638,12 @@ float4 PSReproject(VSOut input) : SV_Target
     {
         float dVal = gDepthTex.SampleLevel(gLinearClamp, uv01, 0);
         return float4(lerp(rawColor * 0.25, TurboHeatmap(dVal), (depthValid != 0) ? 0.85 : 0.15), 1.0);
+    }
+
+    if (latewarpActive != 0)
+    {
+        float3 lwColor = gLatewarpOut.SampleLevel(gLinearClamp, uv01, 0).rgb;
+        return float4(FinalizeComposite(uv01, input.pos.xy, lwColor, rawColor), 1.0);
     }
 
     float4 warpedWithAlpha = SampleSceneWarpedWithValidity(uv01, input.pos.xy);

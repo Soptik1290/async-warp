@@ -257,6 +257,7 @@ void ReprojectionEngine::BeginBenchWindow() {
     m_benchGpuInpaintSum = 0.0;
     m_benchGpuFlowSum = 0.0;
     m_benchGpuDenseFlowSum = 0.0;
+    m_benchGpuLatewarpSum = 0.0;
     m_benchDepthInferSum = 0.0;
     m_benchCount = 0;
     m_benchLastFrameQpc = 0;
@@ -293,6 +294,7 @@ BenchFrameStats ReprojectionEngine::EndBenchWindow() {
         out.gpuInpaintAvgMs = static_cast<float>(m_benchGpuInpaintSum * inv);
         out.gpuFlowAvgMs = static_cast<float>(m_benchGpuFlowSum * inv);
         out.gpuDenseFlowAvgMs = static_cast<float>(m_benchGpuDenseFlowSum * inv);
+        out.gpuLatewarpAvgMs = static_cast<float>(m_benchGpuLatewarpSum * inv);
         out.depthInferAvgMs = static_cast<float>(m_benchDepthInferSum * inv);
     }
     return out;
@@ -502,7 +504,9 @@ void ReprojectionEngine::RenderThreadMain() {
         }
         pipeline.CheckHotReload();
 
-        if (cfg.motionMode == MotionReprojectionMode::Async25DDepth && !depthInitAttempted) {
+        const bool usesAiDepth = (cfg.motionMode == MotionReprojectionMode::Async25DDepth) ||
+                                 (cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp);
+        if (usesAiDepth && !depthInitAttempted) {
             depthInitAttempted = true;
             depthEstimator.Initialize(currentAdapterIdx);
         }
@@ -650,7 +654,8 @@ void ReprojectionEngine::RenderThreadMain() {
         }
 
         // Non-blocking poll for async DepthEstimator completion + pending downscaled RGB submit
-        if (cfg.motionMode == MotionReprojectionMode::Async25DDepth && depthEstimator.IsReady()) {
+        if ((cfg.motionMode == MotionReprojectionMode::Async25DDepth ||
+             cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp) && depthEstimator.IsReady()) {
             pipeline.TrySubmitDepthFrameNonBlocking(dx.Context(), depthEstimator);
             uint32_t dW = 0, dH = 0;
             float dMs = 0.0f;
@@ -812,13 +817,14 @@ void ReprojectionEngine::RenderThreadMain() {
             }
             if (cfg.motionMode == MotionReprojectionMode::DenseResidualFlow) {
                 extrapFactor = std::clamp(elapsedSinceFrameSec / avgDtSec, 0.0f, cfg.extrapolationStrength) * brake * menuState.warpBlend;
-            } else if (cfg.motionMode == MotionReprojectionMode::Async25DDepth) {
+            } else if (cfg.motionMode == MotionReprojectionMode::Async25DDepth ||
+                       cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp) {
                 predT = translationEstimator.PredictExtrapolation(
                     elapsedSinceFrameSec, avgDtSec, cfg.extrapolationStrength, cfg.wasdBrakeMs, moveState, menuState.pausedForMenu);
                 predT.tx *= menuState.warpBlend;
                 predT.ty *= menuState.warpBlend;
                 predT.tz *= menuState.warpBlend;
-                if (!pipeline.HasValidDepth()) {
+                if (cfg.motionMode == MotionReprojectionMode::Async25DDepth && !pipeline.HasValidDepth()) {
                     // Graceful fallback to Dense Residual Flow if depth map is still warming up / missing model
                     extrapFactor = std::clamp(elapsedSinceFrameSec / avgDtSec, 0.0f, cfg.extrapolationStrength) * brake * menuState.warpBlend;
                 }
@@ -890,7 +896,8 @@ void ReprojectionEngine::RenderThreadMain() {
                 cfg,
                 uvBounds,
                 &profiler);
-            if (cfg.motionMode == MotionReprojectionMode::Async25DDepth && depthEstimator.IsReady()) {
+            if ((cfg.motionMode == MotionReprojectionMode::Async25DDepth ||
+                 cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp) && depthEstimator.IsReady()) {
                 pipeline.DispatchDepthColorDownscale(dx.Context(), uvBounds);
             }
             profiler.EndFrame(dx.Context());
@@ -951,6 +958,10 @@ void ReprojectionEngine::RenderThreadMain() {
             m_telemetry.depthReady = depthEstimator.IsReady();
             m_telemetry.depthInferenceMs = latestDepthInferMs;
             m_telemetry.depthStatus = depthEstimator.StatusString();
+            m_telemetry.latewarpReady = pipeline.IsLatewarpReady();
+            m_telemetry.latewarpDllPresent = pipeline.IsLatewarpDllPresent();
+            m_telemetry.latewarpStatus = pipeline.LatewarpStatus();
+            m_telemetry.latewarpVersion = pipeline.LatewarpDllVersion();
             m_telemetry.captureWidth = capInfo.width > 0 ? capInfo.width : m_telemetry.captureWidth;
             m_telemetry.captureHeight = capInfo.height > 0 ? capInfo.height : m_telemetry.captureHeight;
             m_telemetry.shaderReloadCount = pipeline.ShaderReloadCount();
@@ -978,6 +989,7 @@ void ReprojectionEngine::RenderThreadMain() {
             m_benchGpuInpaintSum += profiler.LatestTimings().inpaintPullPushMs;
             m_benchGpuFlowSum += profiler.LatestTimings().opticalFlowMs;
             m_benchGpuDenseFlowSum += profiler.LatestTimings().denseFlowMs;
+            m_benchGpuLatewarpSum += profiler.LatestTimings().latewarpMs;
             m_benchDepthInferSum += latestDepthInferMs;
             ++m_benchCount;
         }

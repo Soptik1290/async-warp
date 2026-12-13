@@ -201,7 +201,7 @@ void ControlPanel::Render(
 
         if (!isBenchmarkRunning) {
             ImGui::BeginDisabled(!isAttached || outActions.selectedTargetHwnd == nullptr);
-            if (ImGui::Button("Run Auto-Benchmark (Phase 7 3-Mode Sweep)", ImVec2(-1.0f, 24.0f))) {
+            if (ImGui::Button("Run Auto-Benchmark (Phase 8 4-Mode Sweep)", ImVec2(-1.0f, 24.0f))) {
                 outActions.requestRunBenchmark = true;
             }
             ImGui::EndDisabled();
@@ -234,13 +234,22 @@ void ControlPanel::Render(
         const char* motionModes[] = {
             "3DoF Pure Rotation (Fastest + WASD History Guard)",
             "3DoF + Dense Residual Flow (WASD Parallax)",
-            "6DoF Async 2.5D AI Depth (Depth Anything V2)"
+            "6DoF Async 2.5D AI Depth (Depth Anything V2)",
+            "NVIDIA Latewarp (Official BYO DLL)"
         };
         if (ImGui::Combo("Motion Reprojection", &motionInt, motionModes, IM_ARRAYSIZE(motionModes))) {
             cfg.motionMode = static_cast<MotionReprojectionMode>(motionInt);
             outActions.configChanged = true;
         }
-        ImGui::SetItemTooltip("Choose 3DoF rotation warp, HLSL Dense Residual Flow parallax, or 6DoF Async AI Depth warp.");
+        ImGui::SetItemTooltip("Choose 3DoF rotation, Dense Flow parallax, Async 2.5D AI Depth, or NVIDIA Latewarp (BYO nvngx_latewarp.dll).");
+        if (cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp) {
+            if (telemetry.latewarpReady) {
+                ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f), "Latewarp DLL: %s", telemetry.latewarpStatus.c_str());
+            } else {
+                ImGui::TextColored(ImVec4(1.0f, 0.70f, 0.25f, 1.0f), "Latewarp Fallback -> Mode 3: %s",
+                                   telemetry.latewarpStatus.empty() ? "Place nvngx_latewarp.dll next to AsyncWarp.exe" : telemetry.latewarpStatus.c_str());
+            }
+        }
 
         if (ImGui::SliderFloat("Horizontal FOV (deg)", &cfg.horizontalFovDeg, 50.0f, 125.0f, "%.1f")) {
             outActions.configChanged = true;
@@ -313,8 +322,14 @@ void ControlPanel::Render(
 
         ImGui::Columns(2, "telCols", false);
         ImGui::Text("Game / Overlay: %.1f / %.1f Hz", telemetry.capturedGameFps, telemetry.overlayRefreshFps);
-        ImGui::Text("GPU Warp+Inpaint: %.3f + %.3f ms",
-                    telemetry.gpuTimings.reprojectMs, telemetry.gpuTimings.inpaintPullPushMs);
+        ImGui::Text("GPU Warp+Inpaint: %.3f + %.3f ms%s",
+                    telemetry.gpuTimings.reprojectMs, telemetry.gpuTimings.inpaintPullPushMs,
+                    (cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp && telemetry.latewarpReady) ? " (LW)" : "");
+        if (cfg.motionMode == MotionReprojectionMode::NvidiaLatewarp || telemetry.gpuTimings.latewarpMs > 0.0f) {
+            ImGui::Text("Latewarp: %.3f ms (%s)",
+                        telemetry.gpuTimings.latewarpMs,
+                        telemetry.latewarpReady ? (telemetry.latewarpVersion.empty() ? "Ready" : telemetry.latewarpVersion.c_str()) : "Fallback");
+        }
         ImGui::Text("Scanout Age: %.3f ms (Latch %.2f)",
                     telemetry.inputToScanoutAgeMs, telemetry.lateLatchDelayMs);
         ImGui::NextColumn();

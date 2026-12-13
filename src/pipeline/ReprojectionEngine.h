@@ -66,6 +66,11 @@ struct TelemetrySnapshot {
     float depthInferenceMs = 0.0f;
     std::string depthStatus;
 
+    bool latewarpReady = false;
+    bool latewarpDllPresent = false;
+    std::string latewarpStatus;
+    std::string latewarpVersion;
+
     uint32_t captureWidth = 0;
     uint32_t captureHeight = 0;
     uint32_t shaderReloadCount = 0;
@@ -85,6 +90,7 @@ struct BenchFrameStats {
     float gpuInpaintAvgMs = 0.0f;
     float gpuFlowAvgMs = 0.0f;
     float gpuDenseFlowAvgMs = 0.0f;
+    float gpuLatewarpAvgMs = 0.0f;
     float depthInferAvgMs = 0.0f;
     float blackBorderPct = 0.0f;
     uint32_t sampleCount = 0;
@@ -151,6 +157,7 @@ private:
     double m_benchGpuInpaintSum = 0.0;
     double m_benchGpuFlowSum = 0.0;
     double m_benchGpuDenseFlowSum = 0.0;
+    double m_benchGpuLatewarpSum = 0.0;
     double m_benchDepthInferSum = 0.0;
     uint32_t m_benchCount = 0;
     int64_t m_benchLastFrameQpc = 0;
