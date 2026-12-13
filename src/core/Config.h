@@ -11,6 +11,12 @@ enum class WarpMode : int {
     Off = 2
 };
 
+enum class MotionReprojectionMode : int {
+    Pure3DoF = 0,
+    DenseResidualFlow = 1,
+    Async25DDepth = 2
+};
+
 enum class EdgeFillMode : int {
     Black = 0,
     ClampedEdge = 1,
@@ -24,7 +30,9 @@ enum class DebugViewMode : int {
     ABSplitScreen = 1,
     HudMaskHeatmap = 2,
     OpticalFlowGrid = 3,
-    HistoryCache = 4
+    HistoryCache = 4,
+    DenseResidualFlow = 5,
+    DepthMapHeatmap = 6
 };
 
 enum class MenuPauseMode : int {
@@ -50,10 +58,14 @@ enum class TimestampSource : int {
 
 struct AsyncWarpConfig {
     // Reprojection & camera
+    MotionReprojectionMode motionMode = MotionReprojectionMode::Pure3DoF;
     WarpMode warpMode = WarpMode::Perspective3DoF;
     float horizontalFovDeg = 90.0f;
     float maxWarpDeg = 25.0f;
     SamplingMode samplingMode = SamplingMode::CatmullRom5Tap;
+    float extrapolationStrength = 0.85f;
+    float wasdBrakeMs = 10.0f;
+    float disocclusionThreshold = 0.18f;
 
     // Sensitivity / calibration
     bool autoCalibrateSensitivity = true;

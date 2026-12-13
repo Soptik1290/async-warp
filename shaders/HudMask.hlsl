@@ -20,6 +20,7 @@ Texture2D<float4>   gFrameCurr    : register(t0);
 Texture2D<float4>   gFramePrev    : register(t1);
 Texture2D<float>    gMaskPrev     : register(t2);
 Texture2D<float2>   gHudTempIn    : register(t3);
+Texture2D<float>    gFilledPrev   : register(t4);
 SamplerState        gLinearClamp  : register(s0);
 
 RWTexture2D<float>  gMaskOut      : register(u0);
@@ -120,7 +121,7 @@ void CSUpdateHudMask(uint3 dtid : SV_DispatchThreadID)
     gMaskOut[dtid.xy] = nextVal;
 }
 
-// Separable Pass 1: Bounded horizontal enclosure scan for solid HUD interiors (e.g. radar, HP/armor bars)
+// Separable Pass 1: Alpha-aware bounded horizontal enclosure scan for opaque & translucent HUD interiors
 [numthreads(8, 8, 1)]
 void CSHudFillH(uint3 dtid : SV_DispatchThreadID)
 {
@@ -140,20 +141,30 @@ void CSHudFillH(uint3 dtid : SV_DispatchThreadID)
     float3 prevRGB = gFramePrev.SampleLevel(gLinearClamp, sampleUV, 0).rgb;
     float staticDiff = length(currRGB - prevRGB);
 
-    if (staticDiff >= 0.015)
+    float2 prevWarped01 = ReprojectCurrToPrevUV(uv01);
+    float warpedDiff = staticDiff;
+    if (all(prevWarped01 >= 0.01) && all(prevWarped01 <= 0.99))
+    {
+        float3 prevW = gFramePrev.SampleLevel(gLinearClamp, lerp(uvMin, uvMax, prevWarped01), 0).rgb;
+        warpedDiff = length(currRGB - prevW);
+    }
+
+    // Translucent HUD interior retains attenuated frame-to-frame difference (up to ~50% alpha over high-contrast scenery)
+    const bool interiorCandidate = (staticDiff < 0.38) || (staticDiff < warpedDiff * 0.90);
+    if (!interiorCandidate)
     {
         gHudTempOut[dtid.xy] = float2(seed, 0.0);
         return;
     }
 
-    const int radius = 24; // covers up to ~96 full-res px wide solid HUD elements without bridging scene specks
+    const int radius = 92; // up to ~368 full-res px wide HUD panels (HP bars, radar, FPS boxes)
     float maxL = 0.0;
     float maxR = 0.0;
     int x = (int)dtid.x;
     int y = (int)dtid.y;
     int maxX = (int)maskW - 1;
 
-    for (int dx = 1; dx <= radius; ++dx)
+    for (int dx = 1; dx <= radius; dx += (dx < 24 ? 1 : 2))
     {
         if (x - dx >= 0)
             maxL = max(maxL, gMaskPrev.Load(int3(x - dx, y, 0)));
@@ -161,11 +172,36 @@ void CSHudFillH(uint3 dtid : SV_DispatchThreadID)
             maxR = max(maxR, gMaskPrev.Load(int3(x + dx, y, 0)));
     }
 
-    float hEnclosed = min(maxL, maxR);
-    gHudTempOut[dtid.xy] = float2(seed, hEnclosed);
+    float hEnclosed = (maxL >= 0.65 && maxR >= 0.65) ? min(maxL, maxR) : 0.0;
+
+    // A crisp, static edge horizontally bridged between two confirmed HUD corners (e.g., horizontal
+    // top/bottom border of a radar/health bar while panning horizontally) is a valid HUD border seed.
+    float outSeed = seed;
+    if (hEnclosed >= 0.65 && staticDiff < 0.035 && motionActive >= 0.5)
+    {
+        float2 dxTex = float2(frameTexelSize.x * 1.5, 0.0);
+        float2 dyTex = float2(0.0, frameTexelSize.y * 1.5);
+        float3 cL = gFrameCurr.SampleLevel(gLinearClamp, sampleUV - dxTex, 0).rgb;
+        float3 cR = gFrameCurr.SampleLevel(gLinearClamp, sampleUV + dxTex, 0).rgb;
+        float3 cU = gFrameCurr.SampleLevel(gLinearClamp, sampleUV - dyTex, 0).rgb;
+        float3 cD = gFrameCurr.SampleLevel(gLinearClamp, sampleUV + dyTex, 0).rgb;
+        float localContrast = max(max(length(cL - currRGB), length(cR - currRGB)),
+                                  max(length(cU - currRGB), length(cD - currRGB)));
+        if (localContrast >= 0.055)
+        {
+            outSeed = max(outSeed, hEnclosed);
+        }
+    }
+
+    if (staticDiff >= 0.065 && staticDiff >= warpedDiff * 0.85)
+    {
+        // High-contrast moving pattern behind alpha panel: slightly softer confidence than opaque fill
+        hEnclosed *= 0.90;
+    }
+    gHudTempOut[dtid.xy] = float2(outSeed, hEnclosed);
 }
 
-// Separable Pass 2: Bounded vertical enclosure scan; fills only when BOTH H and V enclose a static interior
+// Separable Pass 2: Alpha-aware vertical enclosure scan + temporal hysteresis
 [numthreads(8, 8, 1)]
 void CSHudFillV(uint3 dtid : SV_DispatchThreadID)
 {
@@ -175,21 +211,35 @@ void CSHudFillV(uint3 dtid : SV_DispatchThreadID)
     float2 sh = gHudTempIn.Load(int3(dtid.xy, 0));
     float seed = sh.x;
     float hEnclosed = sh.y;
+    float prevFill = gFilledPrev.Load(int3(dtid.xy, 0));
 
-    if (seed >= 0.55 || hEnclosed < 0.70)
+    if (seed >= 0.55)
     {
         gMaskOut[dtid.xy] = seed;
         return;
     }
 
-    const int radius = 24;
+    if (motionActive < 0.5)
+    {
+        gMaskOut[dtid.xy] = max(seed, saturate(prevFill * 0.992));
+        return;
+    }
+
+    if (hEnclosed < 0.55)
+    {
+        // Outside horizontal HUD enclosure -> decay rapidly to 0 so moving 3D walls never stick
+        gMaskOut[dtid.xy] = max(seed, saturate(prevFill - 0.22));
+        return;
+    }
+
+    const int radius = 72;
     float maxU = 0.0;
     float maxD = 0.0;
     int x = (int)dtid.x;
     int y = (int)dtid.y;
     int maxY = (int)maskH - 1;
 
-    for (int dy = 1; dy <= radius; ++dy)
+    for (int dy = 1; dy <= radius; dy += (dy < 24 ? 1 : 2))
     {
         if (y - dy >= 0)
             maxU = max(maxU, gHudTempIn.Load(int3(x, y - dy, 0)).x);
@@ -197,9 +247,18 @@ void CSHudFillV(uint3 dtid : SV_DispatchThreadID)
             maxD = max(maxD, gHudTempIn.Load(int3(x, y + dy, 0)).x);
     }
 
-    float vEnclosed = min(maxU, maxD);
-    float enclosed = (hEnclosed >= 0.70 && vEnclosed >= 0.70) ? min(hEnclosed, vEnclosed) : 0.0;
-    gMaskOut[dtid.xy] = max(seed, enclosed);
+    float vEnclosed = (maxU >= 0.65 && maxD >= 0.65) ? min(maxU, maxD) : 0.0;
+    if (vEnclosed >= 0.65)
+    {
+        float targetFill = min(hEnclosed, vEnclosed);
+        // Fast lock-on, smooth 6-8 frame hysteresis while enclosed so translucent HUD never flickers
+        float nextFill = max(prevFill * 0.88 + targetFill * 0.25, min(prevFill + 0.30, targetFill));
+        gMaskOut[dtid.xy] = max(seed, saturate(nextFill));
+    }
+    else
+    {
+        gMaskOut[dtid.xy] = max(seed, saturate(prevFill - 0.22));
+    }
 }
 
 [numthreads(8, 8, 1)]

@@ -256,6 +256,8 @@ void ReprojectionEngine::BeginBenchWindow() {
     m_benchGpuWarpSum = 0.0;
     m_benchGpuInpaintSum = 0.0;
     m_benchGpuFlowSum = 0.0;
+    m_benchGpuDenseFlowSum = 0.0;
+    m_benchDepthInferSum = 0.0;
     m_benchCount = 0;
     m_benchLastFrameQpc = 0;
     m_hasDumpStats = false;
@@ -290,6 +292,8 @@ BenchFrameStats ReprojectionEngine::EndBenchWindow() {
         out.gpuWarpAvgMs = static_cast<float>(m_benchGpuWarpSum * inv);
         out.gpuInpaintAvgMs = static_cast<float>(m_benchGpuInpaintSum * inv);
         out.gpuFlowAvgMs = static_cast<float>(m_benchGpuFlowSum * inv);
+        out.gpuDenseFlowAvgMs = static_cast<float>(m_benchGpuDenseFlowSum * inv);
+        out.depthInferAvgMs = static_cast<float>(m_benchDepthInferSum * inv);
     }
     return out;
 }
@@ -345,10 +349,20 @@ void ReprojectionEngine::RenderThreadMain() {
     MenuDetector menuDetector;
     SensitivityCalibrator calibrator;
     LatencyCalibrator latencyCalibrator;
+    TranslationEstimator translationEstimator;
+    DepthEstimator depthEstimator;
 
     calibrator.Reset(cfg.degreesPerCount);
     latencyCalibrator.Reset(cfg.latencyCompensationMs);
+    translationEstimator.Reset();
     menuDetector.Reset();
+
+    bool depthInitAttempted = false;
+    std::vector<uint16_t> latestDepthR16;
+    std::vector<float> latestDepthFloat;
+    uint32_t latestDepthW = 0;
+    uint32_t latestDepthH = 0;
+    float latestDepthInferMs = 0.0f;
 
     auto publishError = [&](const std::string& msg) {
         AW_LOG_ERROR("%s", msg.c_str());
@@ -442,6 +456,12 @@ void ReprojectionEngine::RenderThreadMain() {
         // Handle adapter switch cleanly on the fly
         if (cfg.adapterIndex != currentAdapterIdx) {
             AW_LOG_INFO("Switching D3D11 adapter %u -> %u", currentAdapterIdx, cfg.adapterIndex);
+            depthEstimator.Shutdown();
+            depthInitAttempted = false;
+            latestDepthFloat.clear();
+            latestDepthW = 0;
+            latestDepthH = 0;
+            translationEstimator.Reset();
             capture.Stop();
             overlay.Destroy();
             m_overlayHwnd.store(nullptr);
@@ -481,6 +501,11 @@ void ReprojectionEngine::RenderThreadMain() {
             prevHistoryCacheEnabled = cfg.historyCacheEnabled;
         }
         pipeline.CheckHotReload();
+
+        if (cfg.motionMode == MotionReprojectionMode::Async25DDepth && !depthInitAttempted) {
+            depthInitAttempted = true;
+            depthEstimator.Initialize(currentAdapterIdx);
+        }
 
         // Wait on Flip-Model SwapChain latency object before warping
         overlay.WaitForNextFrame(50);
@@ -561,6 +586,13 @@ void ReprojectionEngine::RenderThreadMain() {
 
         // Check if a new game frame arrived from WGC
         CapturedFrameInfo capInfo{};
+        bool acquiredNewFrame = false;
+        float newFrameDeltaYaw = 0.0f;
+        float newFrameDeltaPitch = 0.0f;
+        int64_t newFramePrevQpc = 0;
+        int64_t newFrameCurrQpc = 0;
+        float newFrameDtSec = 0.033f;
+
         if (capture.TryAcquireLatestFrame(dx.Device(), dx.Context(), stagingCaptureTex.GetAddressOf(), capInfo)) {
             ++capturedFramesInWindow;
 
@@ -607,6 +639,58 @@ void ReprojectionEngine::RenderThreadMain() {
                 &profiler,
                 menuState.pausedForMenu,
                 freezeHudLearning);
+
+            acquiredNewFrame = true;
+            newFrameDeltaYaw = static_cast<float>(betweenDelta.dx) * activeDegPerCount * kDegToRad;
+            newFrameDeltaPitch = (cfg.invertY ? static_cast<float>(betweenDelta.dy) : static_cast<float>(-betweenDelta.dy))
+                                 * activeDegPerCount * kDegToRad;
+            newFramePrevQpc = prevCaptureBaseQpc;
+            newFrameCurrQpc = baseQpc;
+            newFrameDtSec = frameDtSec;
+        }
+
+        // Non-blocking poll for async DepthEstimator completion + pending downscaled RGB submit
+        if (cfg.motionMode == MotionReprojectionMode::Async25DDepth && depthEstimator.IsReady()) {
+            pipeline.TrySubmitDepthFrameNonBlocking(dx.Context(), depthEstimator);
+            uint32_t dW = 0, dH = 0;
+            float dMs = 0.0f;
+            if (depthEstimator.TryConsumeLatestDepth(latestDepthR16, latestDepthFloat, dW, dH, dMs)) {
+                pipeline.UploadDepthMapR16F(dx.Context(), latestDepthR16.data(), dW, dH);
+                latestDepthW = dW;
+                latestDepthH = dH;
+                latestDepthInferMs = dMs;
+            }
+        }
+
+        // Non-blocking poll for DenseResidualFlow 16x9 Grid -> TranslationEstimator + 6DoF History Ring
+        {
+            std::array<DenseFlowGridSample, ReprojectionPipeline::kDenseGridCount> gridSamples{};
+            int64_t gPrevQpc = 0, gCurrQpc = 0;
+            float gDtSec = 0.033f;
+            bool gMenuPaused = false;
+            if (pipeline.PollDenseFlowGrid(dx.Context(), gridSamples, gPrevQpc, gCurrQpc, gDtSec, gMenuPaused)) {
+                translationEstimator.UpdateFromFrameFlow(
+                    gridSamples.data(),
+                    gridSamples.size(),
+                    latestDepthFloat,
+                    latestDepthW,
+                    latestDepthH,
+                    gDtSec,
+                    gMenuPaused || menuState.pausedForMenu);
+
+                // Compute weighted mean residual flow UV to accumulate into 6DoF History Ring slots
+                double sumFx = 0.0, sumFy = 0.0, sumW = 0.0;
+                for (const auto& s : gridSamples) {
+                    if (s.confidence >= 0.25f) {
+                        sumFx += static_cast<double>(s.flowUvX) * s.confidence;
+                        sumFy += static_cast<double>(s.flowUvY) * s.confidence;
+                        sumW += s.confidence;
+                    }
+                }
+                const float medFlowX = (sumW > 0.1) ? static_cast<float>(sumFx / sumW) : 0.0f;
+                const float medFlowY = (sumW > 0.1) ? static_cast<float>(sumFy / sumW) : 0.0f;
+                pipeline.NotifyHistoryStepTranslation(translationEstimator.LastFrameTranslation(), medFlowX, medFlowY);
+            }
         }
 
         // Non-blocking calibration readback -> runs ONLY when GPU OpticalFlow actually finished
@@ -700,12 +784,45 @@ void ReprojectionEngine::RenderThreadMain() {
         rawYawRad = std::clamp(rawYawRad, -maxWarpRad, maxWarpRad) * menuState.warpBlend;
         rawPitchRad = std::clamp(rawPitchRad, -maxWarpRad, maxWarpRad) * menuState.warpBlend;
 
-        float resStrafeUvX = 0.0f;
-        float resStrafeUvY = 0.0f;
-        if (cfg.strafeCompEnabled && lastCaptureBaseQpc > 0) {
+        const float resStrafeUvX_unused = 0.0f;
+        const float resStrafeUvY_unused = 0.0f;
+        float resStrafeUvX = resStrafeUvX_unused;
+        float resStrafeUvY = resStrafeUvY_unused;
+        if (cfg.motionMode == MotionReprojectionMode::Pure3DoF && cfg.strafeCompEnabled && lastCaptureBaseQpc > 0) {
             const float sinceFrameSec = std::clamp(static_cast<float>(QpcToSec(preWarpQpc - lastCaptureBaseQpc)), 0.0f, 0.045f);
             resStrafeUvX = std::clamp(residualRateUvPerSecX * sinceFrameSec * cfg.strafeCompStrength * menuState.warpBlend, -0.04f, 0.04f);
             resStrafeUvY = std::clamp(residualRateUvPerSecY * sinceFrameSec * cfg.strafeCompStrength * menuState.warpBlend, -0.04f, 0.04f);
+        }
+
+        // Lock-free WASD keyboard state + mode-specific translation / extrapolation
+        const MoveInputState moveState = m_rawInput.QueryMoveState(preWarpQpc);
+        const float elapsedSinceFrameSec = (lastCaptureBaseQpc > 0 && preWarpQpc > lastCaptureBaseQpc)
+            ? static_cast<float>(QpcToSec(preWarpQpc - lastCaptureBaseQpc))
+            : 0.0f;
+        const float avgDtSec = static_cast<float>((std::max)(avgFrameIntervalMs, 4.0) * 0.001);
+
+        float extrapFactor = 0.0f;
+        Translation3D predT{};
+        if (!menuState.pausedForMenu && cfg.motionMode != MotionReprojectionMode::Pure3DoF) {
+            float brake = 1.0f;
+            if (!moveState.wasdActive && !moveState.jumpHeld && !moveState.crouchHeld) {
+                const float tau = (std::max)(1.0f, cfg.wasdBrakeMs);
+                brake = std::exp(-moveState.msSinceMoveKeyReleased / tau);
+                if (brake < 0.02f) brake = 0.0f;
+            }
+            if (cfg.motionMode == MotionReprojectionMode::DenseResidualFlow) {
+                extrapFactor = std::clamp(elapsedSinceFrameSec / avgDtSec, 0.0f, cfg.extrapolationStrength) * brake * menuState.warpBlend;
+            } else if (cfg.motionMode == MotionReprojectionMode::Async25DDepth) {
+                predT = translationEstimator.PredictExtrapolation(
+                    elapsedSinceFrameSec, avgDtSec, cfg.extrapolationStrength, cfg.wasdBrakeMs, moveState, menuState.pausedForMenu);
+                predT.tx *= menuState.warpBlend;
+                predT.ty *= menuState.warpBlend;
+                predT.tz *= menuState.warpBlend;
+                if (!pipeline.HasValidDepth()) {
+                    // Graceful fallback to Dense Residual Flow if depth map is still warming up / missing model
+                    extrapFactor = std::clamp(elapsedSinceFrameSec / avgDtSec, 0.0f, cfg.extrapolationStrength) * brake * menuState.warpBlend;
+                }
+            }
         }
 
         // Pass A: Reproject & Present
@@ -721,9 +838,10 @@ void ReprojectionEngine::RenderThreadMain() {
             preWarpQpc,
             cfg,
             uvBounds,
-            &profiler);
-
-        profiler.EndFrame(dx.Context());
+            &profiler,
+            predT,
+            extrapFactor,
+            moveState.wasdActive);
 
         {
             std::string dumpPath;
@@ -746,14 +864,37 @@ void ReprojectionEngine::RenderThreadMain() {
             }
         }
 
+        profiler.EndFrame(dx.Context());
+
         const bool useTearing = (cfg.presentMode == PresentMode::AllowTearing) && dx.IsTearingSupported();
         if (!overlay.Present(useTearing)) {
             publishError("SwapChain Present failed (device reset/lost)");
             break;
         }
 
-        // Capture postPresentQpc immediately after Present() so pacing sleep never inflates scanout age
+        // Capture postPresentQpc immediately after Present() so pacing sleep & background passes never inflate scanout age
         const int64_t postPresentQpc = QpcNow();
+
+        // Dispatch game-rate Dense Residual Flow & 336x196 depth downscale AFTER Present() in its own profiler bracket
+        if (acquiredNewFrame && cfg.motionMode != MotionReprojectionMode::Pure3DoF) {
+            profiler.CollectAvailableResults(dx.Context());
+            profiler.BeginFrame(dx.Context());
+            pipeline.DispatchDenseResidualFlow(
+                dx.Context(),
+                newFrameDeltaYaw,
+                newFrameDeltaPitch,
+                newFramePrevQpc,
+                newFrameCurrQpc,
+                newFrameDtSec,
+                menuState.pausedForMenu,
+                cfg,
+                uvBounds,
+                &profiler);
+            if (cfg.motionMode == MotionReprojectionMode::Async25DDepth && depthEstimator.IsReady()) {
+                pipeline.DispatchDepthColorDownscale(dx.Context(), uvBounds);
+            }
+            profiler.EndFrame(dx.Context());
+        }
 
         if (useTearing) {
             PaceTearingFrame(hiResTimer, loopStartQpc, cfg.tearingTargetFps);
@@ -805,6 +946,11 @@ void ReprojectionEngine::RenderThreadMain() {
             m_telemetry.calibration = calibrator.Report();
             m_telemetry.latency = latencyCalibrator.Report();
             m_telemetry.menuState = menuState;
+            m_telemetry.moveState = moveState;
+            m_telemetry.predTranslation = predT;
+            m_telemetry.depthReady = depthEstimator.IsReady();
+            m_telemetry.depthInferenceMs = latestDepthInferMs;
+            m_telemetry.depthStatus = depthEstimator.StatusString();
             m_telemetry.captureWidth = capInfo.width > 0 ? capInfo.width : m_telemetry.captureWidth;
             m_telemetry.captureHeight = capInfo.height > 0 ? capInfo.height : m_telemetry.captureHeight;
             m_telemetry.shaderReloadCount = pipeline.ShaderReloadCount();
@@ -831,12 +977,15 @@ void ReprojectionEngine::RenderThreadMain() {
             m_benchGpuWarpSum += profiler.LatestTimings().reprojectMs;
             m_benchGpuInpaintSum += profiler.LatestTimings().inpaintPullPushMs;
             m_benchGpuFlowSum += profiler.LatestTimings().opticalFlowMs;
+            m_benchGpuDenseFlowSum += profiler.LatestTimings().denseFlowMs;
+            m_benchDepthInferSum += latestDepthInferMs;
             ++m_benchCount;
         }
     }
 
     // Guaranteed cleanup in reverse order; always restore overscan window rect!
     overscan.Restore();
+    depthEstimator.Shutdown();
     capture.Stop();
     overlay.Destroy();
     m_overlayHwnd.store(nullptr);

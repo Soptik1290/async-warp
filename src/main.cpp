@@ -3,6 +3,7 @@
 #include "core/Logger.h"
 #include "core/Timer.h"
 #include "core/WindowEnumerator.h"
+#include "depth/DepthEstimator.h"
 #include "input/RawInputManager.h"
 #include "pipeline/Dx11Device.h"
 #include "pipeline/GpuProfiler.h"
@@ -10,6 +11,7 @@
 #include "pipeline/ReprojectionEngine.h"
 #include "pipeline/ReprojectionPipeline.h"
 #include "pipeline/SensitivityCalibrator.h"
+#include "pipeline/TranslationEstimator.h"
 #include "bench/LiveBenchmark.h"
 #include "ui/ControlPanel.h"
 
@@ -418,7 +420,7 @@ int RunSelfTest() {
 
         const int64_t nowQpc4 = QpcNow();
         for (int ef = 0; ef < 5; ++ef) {
-            for (int dv = 0; dv < 5; ++dv) {
+            for (int dv = 0; dv < 7; ++dv) {
                 cfg.edgeFillMode = static_cast<EdgeFillMode>(ef);
                 cfg.debugView = static_cast<DebugViewMode>(dv);
                 cfg.overlayCrosshairEnabled = true;
@@ -444,7 +446,7 @@ int RunSelfTest() {
             AW_LOG_ERROR("FAIL: GPU Timestamp Query returned %.4f ms", profiler.LatestTimings().reprojectMs);
             return 1;
         }
-        AW_LOG_INFO("[PASS] Test 4: All 5 Edge Fill Modes & 5 Debug Views rendered; GPU Reproject=%.4f ms.",
+        AW_LOG_INFO("[PASS] Test 4: All 5 Edge Fill Modes & 7 Debug Views rendered; GPU Reproject=%.4f ms.",
                     profiler.LatestTimings().reprojectMs);
     }
 
@@ -462,6 +464,10 @@ int RunSelfTest() {
         c1.overscanEnabled = true;
         c1.overscanMarginPct = 7.5f;
         c1.debugView = DebugViewMode::ABSplitScreen;
+        c1.motionMode = MotionReprojectionMode::Async25DDepth;
+        c1.extrapolationStrength = 0.72f;
+        c1.wasdBrakeMs = 14.5f;
+        c1.disocclusionThreshold = 0.24f;
 
         const std::string json = ConfigStore::SerializeJson(c1);
         AsyncWarpConfig c2{};
@@ -849,6 +855,583 @@ int RunSelfTest() {
                     bestTimings10.opticalFlowMs, bestTimings10.hudMaskMs, bestTimings10.historyCacheMs, bestTimings10.inpaintPullPushMs, bestTimings10.reprojectMs);
     }
 
+    // Test 11: Universal Translucent HUD Interior Fill & Ghost Eradication (No Manual HUD Boxes)
+    {
+        auto createTranslucentRadarScene = [&](float shiftX) -> ComPtr<ID3D11Texture2D> {
+            std::vector<uint32_t> pixels(W * H, 0);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    float rF = 0.278f, gF = 0.322f, bF = 0.380f; // Flat bottom wall [71, 82, 97]
+                    if (y < 230) {
+                        const float sx = static_cast<float>(x) - shiftX;
+                        const float sy = static_cast<float>(y);
+                        const float v1 = 0.5f + 0.5f * std::sin(sx * 0.14f) * std::cos(sy * 0.14f);
+                        const float chk = ((static_cast<int>(std::floor(sx / 22.0f)) +
+                                            static_cast<int>(std::floor(sy / 22.0f))) & 1) ? 0.20f : 0.0f;
+                        const float lum = std::clamp(0.25f + 0.50f * v1 + chk, 0.10f, 0.95f);
+                        rF = lum * 0.35f;
+                        gF = lum * 0.52f;
+                        bF = std::clamp(0.55f + lum * 0.43f, 0.0f, 1.0f);
+                    }
+                    const bool inRadar = (x >= 220 && x < 290 && y >= 150 && y < 194);
+                    const bool isRadarBorder = inRadar && (x <= 222 || x >= 287 || y <= 152 || y >= 191);
+                    const bool isCrosshair = ((std::abs(static_cast<int>(x) - 320) <= 10 && std::abs(static_cast<int>(y) - 180) <= 1) ||
+                                              (std::abs(static_cast<int>(y) - 180) <= 10 && std::abs(static_cast<int>(x) - 320) <= 1));
+                    if (isRadarBorder || isCrosshair) {
+                        rF = 250.0f / 255.0f; gF = 220.0f / 255.0f; bF = 40.0f / 255.0f;
+                    } else if (inRadar) {
+                        // 50%-alpha translucent HUD tint blended over live moving background
+                        const float tintR = 0.04f, tintG = 0.06f, tintB = 0.09f;
+                        rF = 0.5f * tintR + 0.5f * rF;
+                        gF = 0.5f * tintG + 0.5f * gF;
+                        bF = 0.5f * tintB + 0.5f * bF;
+                    }
+                    uint8_t r = static_cast<uint8_t>(std::clamp(rF * 255.0f, 0.0f, 255.0f));
+                    uint8_t g = static_cast<uint8_t>(std::clamp(gF * 255.0f, 0.0f, 255.0f));
+                    uint8_t b = static_cast<uint8_t>(std::clamp(bF * 255.0f, 0.0f, 255.0f));
+                    pixels[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+                                        (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+                }
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{ pixels.data(), W * 4u, 0 };
+            ComPtr<ID3D11Texture2D> tex;
+            dx.Device()->CreateTexture2D(&td, &init, &tex);
+            return tex;
+        };
+
+        AsyncWarpConfig cfg11{};
+        cfg11.horizontalFovDeg = 90.0f;
+        cfg11.hudMaskEnabled = true;
+        cfg11.hudMaskThreshold = 0.45f;
+        cfg11.historyCacheEnabled = true;
+        cfg11.historyCacheHalfRes = false;
+        cfg11.historyTtlMs = 250.0f;
+        cfg11.edgeFillMode = EdgeFillMode::PullPushInpaint;
+        cfg11.debugView = DebugViewMode::FinalOutput;
+        cfg11.overlayCrosshairEnabled = false;
+
+        pipeline.ClearHudMask(dx.Context());
+        pipeline.ClearHistoryCache(dx.Context());
+        const int64_t tBase11 = QpcNow();
+        int64_t lastQpc11 = tBase11;
+        for (int step = 0; step < 15; ++step) {
+            auto tex = createTranslucentRadarScene(-20.0f * static_cast<float>(step));
+            const int64_t prevQpc = tBase11 + MsToQpc(static_cast<double>(step - 1) * 33.333);
+            const int64_t currQpc = tBase11 + MsToQpc(static_cast<double>(step) * 33.333);
+            lastQpc11 = currQpc;
+            pipeline.ProcessNewGameFrame(
+                dx.Context(), tex.Get(), (step == 0) ? 0 : 160, 0,
+                prevQpc, currQpc, 0.033f, cfg11, uvBounds, 0.022f, &profiler);
+        }
+
+        ID3D11Texture2D* hudTex11 = pipeline.HudMaskTexture();
+        D3D11_TEXTURE2D_DESC hd11{};
+        hudTex11->GetDesc(&hd11);
+        hd11.Usage = D3D11_USAGE_STAGING; hd11.BindFlags = 0; hd11.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgHud11;
+        dx.Device()->CreateTexture2D(&hd11, nullptr, &stgHud11);
+        dx.Context()->CopyResource(stgHud11.Get(), hudTex11);
+        dx.Context()->Flush();
+
+        auto halfToFloat11 = [](uint16_t h) -> float {
+            uint32_t sign = (h >> 15) & 1u;
+            uint32_t exp = (h >> 10) & 0x1Fu;
+            uint32_t mant = h & 0x3FFu;
+            if (exp == 0) return 0.0f;
+            uint32_t fBits = (sign << 31) | ((exp + 112) << 23) | (mant << 13);
+            float out = 0.0f;
+            std::memcpy(&out, &fBits, sizeof(out));
+            return out;
+        };
+        D3D11_MAPPED_SUBRESOURCE mapHud11{};
+        dx.Context()->Map(stgHud11.Get(), 0, D3D11_MAP_READ, 0, &mapHud11);
+        auto sampleMask11 = [&](uint32_t fx, uint32_t fy) -> float {
+            const auto* row = reinterpret_cast<const uint16_t*>(
+                static_cast<const uint8_t*>(mapHud11.pData) + (fy / 2) * mapHud11.RowPitch);
+            return halfToFloat11(row[fx / 2]);
+        };
+        const float translucentCenter = sampleMask11(255, 172);
+        const float borderL11 = sampleMask11(221, 172);
+        const float borderR11 = sampleMask11(288, 172);
+        const float borderU11 = sampleMask11(255, 151);
+        const float borderD11 = sampleMask11(255, 192);
+        const float flatWall11 = sampleMask11(440, 270);
+        dx.Context()->Unmap(stgHud11.Get(), 0);
+
+        if (translucentCenter <= 0.65f || flatWall11 >= 0.05f) {
+            AW_LOG_ERROR("FAIL: Test 11 Translucent HUD interior failed (center=%.3f <= 0.65 | borders L=%.3f R=%.3f U=%.3f D=%.3f | flatWall=%.3f >= 0.05)",
+                         translucentCenter, borderL11, borderR11, borderU11, borderD11, flatWall11);
+            return 1;
+        }
+
+        D3D11_TEXTURE2D_DESC outDesc11{};
+        outDesc11.Width = W; outDesc11.Height = H; outDesc11.MipLevels = 1; outDesc11.ArraySize = 1;
+        outDesc11.Format = DXGI_FORMAT_B8G8R8A8_UNORM; outDesc11.SampleDesc.Count = 1;
+        outDesc11.Usage = D3D11_USAGE_DEFAULT; outDesc11.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> outTex11;
+        ComPtr<ID3D11RenderTargetView> outRtv11;
+        dx.Device()->CreateTexture2D(&outDesc11, nullptr, &outTex11);
+        dx.Device()->CreateRenderTargetView(outTex11.Get(), nullptr, &outRtv11);
+        D3D11_TEXTURE2D_DESC stgDesc11 = outDesc11;
+        stgDesc11.Usage = D3D11_USAGE_STAGING; stgDesc11.BindFlags = 0; stgDesc11.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgOut11;
+        dx.Device()->CreateTexture2D(&stgDesc11, nullptr, &stgOut11);
+
+        pipeline.RenderReprojected(
+            dx.Context(), outRtv11.Get(), W, H,
+            0.046875f, 0.0f, 0.0f, 0.0f, lastQpc11 + MsToQpc(16.0),
+            cfg11, uvBounds, &profiler);
+        dx.Context()->CopyResource(stgOut11.Get(), outTex11.Get());
+        dx.Context()->Flush();
+
+        D3D11_MAPPED_SUBRESOURCE mapOut11{};
+        dx.Context()->Map(stgOut11.Get(), 0, D3D11_MAP_READ, 0, &mapOut11);
+        const auto* ghostRow11 = reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(mapOut11.pData) + 172u * mapOut11.RowPitch);
+        const uint32_t ghostPx11 = ghostRow11[212];
+        dx.Context()->Unmap(stgOut11.Get(), 0);
+        const int gB11 = static_cast<int>(ghostPx11 & 0xFFu);
+        const int gG11 = static_cast<int>((ghostPx11 >> 8) & 0xFFu);
+        const int gR11 = static_cast<int>((ghostPx11 >> 16) & 0xFFu);
+        if (gB11 <= gR11 + 30) {
+            AW_LOG_ERROR("FAIL: Test 11 translucent HUD ghost detected at (212,172): RGB=(%d,%d,%d)", gR11, gG11, gB11);
+            return 1;
+        }
+        AW_LOG_INFO("[PASS] Test 11: Translucent 50%% HUD interior=%.3f (>0.65), flatWall=%.3f (<0.05), ghost@(212,172) RGB=(%d,%d,%d).",
+                    translucentCenter, flatWall11, gR11, gG11, gB11);
+    }
+
+    // Test 12: Dense Residual Flow + HUD Zeroing + GPU Budget + WASD Braking
+    {
+        auto evalWorldPattern = [](float wx, float wy) -> uint32_t {
+            const float v1 = 0.5f + 0.5f * std::sin(wx * 0.13f) * std::cos(wy * 0.11f);
+            const float v2 = 0.5f + 0.5f * std::sin(wx * 0.047f + wy * 0.061f);
+            const float chk = ((static_cast<int>(std::floor(wx / 18.0f)) +
+                                static_cast<int>(std::floor(wy / 18.0f))) & 1) ? 0.22f : 0.0f;
+            const float lum = std::clamp(0.18f + 0.45f * v1 + 0.22f * v2 + chk, 0.05f, 0.96f);
+            const uint8_t r = static_cast<uint8_t>(std::clamp(lum * 210.0f, 0.0f, 255.0f));
+            const uint8_t g = static_cast<uint8_t>(std::clamp(lum * 225.0f, 0.0f, 255.0f));
+            const uint8_t b = static_cast<uint8_t>(std::clamp(lum * 240.0f, 0.0f, 255.0f));
+            return (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+                   (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+        };
+
+        const float dYawRad = 160.0f * 0.022f * 3.14159265f / 180.0f;
+        const float cy = std::cos(dYawRad);
+        const float sy = std::sin(dYawRad);
+        const float tanH = 1.0f; // fov 90
+        const float tanV = static_cast<float>(H) / static_cast<float>(W);
+
+        auto buildWarpTestFrame = [&](bool applyYawAndStrafe, float worldPanPx) -> ComPtr<ID3D11Texture2D> {
+            std::vector<uint32_t> pixels(W * H, 0);
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    // Static high-contrast corner HUD patch (40..110, 30..70)
+                    if (x >= 40 && x < 110 && y >= 30 && y < 70) {
+                        const uint8_t stripe = ((x + y) % 8 < 4) ? 245 : 40;
+                        pixels[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(stripe) << 16) |
+                                            (200u << 8) | 30u;
+                        continue;
+                    }
+                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(W);
+                    const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(H);
+                    const float ndcX = u * 2.0f - 1.0f;
+                    const float ndcY = 1.0f - v * 2.0f;
+                    float dxR = ndcX * tanH;
+                    float dyR = ndcY * tanV;
+                    float dzR = 1.0f;
+                    if (applyYawAndStrafe) {
+                        const float rx = dxR * cy + dzR * sy;
+                        const float rz = -dxR * sy + dzR * cy;
+                        dxR = rx;
+                        dzR = rz;
+                    }
+                    const float uRot = ((dxR / dzR) / tanH) * 0.5f + 0.5f;
+                    const float vRot = 0.5f - ((dyR / dzR) / tanV) * 0.5f;
+                    // In Curr, near central pillar (x in [240..400], y in [80..280]) strafed -12 px horizontally,
+                    // far side regions strafed -2 px relative to pure rotation (+12 px / +2 px in Prev lookup).
+                    const bool nearPillar = (x >= 240 && x < 400 && y >= 80 && y < 280);
+                    const float extraShift = applyYawAndStrafe ? (nearPillar ? 12.0f : 2.0f) : 0.0f;
+                    const float sx = uRot * static_cast<float>(W) + extraShift - worldPanPx;
+                    const float syCoord = vRot * static_cast<float>(H);
+                    pixels[y * W + x] = evalWorldPattern(sx, syCoord);
+                }
+            }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{ pixels.data(), W * 4u, 0 };
+            ComPtr<ID3D11Texture2D> tex;
+            dx.Device()->CreateTexture2D(&td, &init, &tex);
+            return tex;
+        };
+
+        AsyncWarpConfig cfg12{};
+        cfg12.horizontalFovDeg = 90.0f;
+        cfg12.hudMaskEnabled = true;
+        cfg12.hudMaskThreshold = 0.45f;
+        cfg12.motionMode = MotionReprojectionMode::DenseResidualFlow;
+        cfg12.debugView = DebugViewMode::FinalOutput;
+        cfg12.historyCacheEnabled = false;
+
+        // Warm up HUD mask over 8 rotated frames so corner HUD is locked before measuring flow
+        pipeline.ClearHudMask(dx.Context());
+        const int64_t tBase12 = QpcNow();
+        for (int s = 0; s < 8; ++s) {
+            auto texWarm = buildWarpTestFrame(false, 20.0f * static_cast<float>(s));
+            pipeline.ProcessNewGameFrame(
+                dx.Context(), texWarm.Get(), (s == 0) ? 0 : 160, 0,
+                tBase12 + MsToQpc(static_cast<double>(s - 1) * 33.333),
+                tBase12 + MsToQpc(static_cast<double>(s) * 33.333),
+                0.033f, cfg12, uvBounds, 0.022f, &profiler);
+        }
+
+        // Now submit the exact Prev -> Curr pair (yaw + 12 px near pillar vs 2 px far wall)
+        auto texPrev12 = buildWarpTestFrame(false, 0.0f);
+        auto texCurr12 = buildWarpTestFrame(true, 0.0f);
+        pipeline.ProcessNewGameFrame(
+            dx.Context(), texPrev12.Get(), 0, 0,
+            tBase12 + MsToQpc(300.0), tBase12 + MsToQpc(333.3),
+            0.033f, cfg12, uvBounds, 0.022f, &profiler);
+        pipeline.ProcessNewGameFrame(
+            dx.Context(), texCurr12.Get(), 160, 0,
+            tBase12 + MsToQpc(333.3), tBase12 + MsToQpc(366.6),
+            0.033f, cfg12, uvBounds, 0.022f, &profiler);
+
+        float bestDenseFlowMs12 = 999.0f;
+        for (int r = 0; r < 3; ++r) {
+            profiler.BeginFrame(dx.Context());
+            pipeline.DispatchDenseResidualFlow(
+                dx.Context(), dYawRad, 0.0f,
+                tBase12 + MsToQpc(333.3), tBase12 + MsToQpc(366.6),
+                0.033f, false, cfg12, uvBounds, &profiler);
+            profiler.EndFrame(dx.Context());
+            dx.Context()->Flush();
+            Sleep(2);
+            profiler.CollectAvailableResults(dx.Context());
+            const float ms = profiler.LatestTimings().denseFlowMs;
+            if (ms > 0.0f && ms < bestDenseFlowMs12) {
+                bestDenseFlowMs12 = ms;
+            }
+        }
+
+        std::array<DenseFlowGridSample, ReprojectionPipeline::kDenseGridCount> gridSamples12{};
+        if (!pipeline.ReadbackDenseFlowGridSync(dx.Context(), gridSamples12)) {
+            AW_LOG_ERROR("FAIL: Test 12 ReadbackDenseFlowGridSync failed");
+            return 1;
+        }
+
+        // Check central near-pillar sample (col ~8, row ~4 => u~0.53, v~0.50, inside x=[240..400], y=[80..280])
+        float pillarErrPx = 999.0f;
+        for (const auto& gs : gridSamples12) {
+            if (gs.u >= 0.44f && gs.u <= 0.56f && gs.v >= 0.40f && gs.v <= 0.60f) {
+                const float flowPxX = gs.flowUvX * static_cast<float>(W);
+                const float err = std::abs(flowPxX - 12.0f);
+                pillarErrPx = (std::min)(pillarErrPx, err);
+            }
+        }
+
+        // Also check HUD corner zeroing inside DenseFlowTexture (40..110, 30..70)
+        ID3D11Texture2D* flowTex12 = pipeline.DenseFlowTexture();
+        D3D11_TEXTURE2D_DESC fd12{};
+        flowTex12->GetDesc(&fd12);
+        fd12.Usage = D3D11_USAGE_STAGING; fd12.BindFlags = 0; fd12.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgFlow12;
+        dx.Device()->CreateTexture2D(&fd12, nullptr, &stgFlow12);
+        dx.Context()->CopyResource(stgFlow12.Get(), flowTex12);
+        dx.Context()->Flush();
+        auto halfToFloat12 = [](uint16_t h) -> float {
+            uint32_t sign = (h >> 15) & 1u;
+            uint32_t exp = (h >> 10) & 0x1Fu;
+            uint32_t mant = h & 0x3FFu;
+            if (exp == 0) return 0.0f;
+            uint32_t fBits = (sign << 31) | ((exp + 112) << 23) | (mant << 13);
+            float out = 0.0f;
+            std::memcpy(&out, &fBits, sizeof(out));
+            return out;
+        };
+        D3D11_MAPPED_SUBRESOURCE mapFlow12{};
+        dx.Context()->Map(stgFlow12.Get(), 0, D3D11_MAP_READ, 0, &mapFlow12);
+        const uint32_t hx = (75u * fd12.Width) / W;
+        const uint32_t hy = (50u * fd12.Height) / H;
+        const auto* fRow12 = reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(mapFlow12.pData) + hy * mapFlow12.RowPitch);
+        const float hudFx = halfToFloat12(fRow12[hx * 4 + 0]) * static_cast<float>(W);
+        const float hudFy = halfToFloat12(fRow12[hx * 4 + 1]) * static_cast<float>(H);
+        const float hudFlowPx = std::sqrt(hudFx * hudFx + hudFy * hudFy);
+        dx.Context()->Unmap(stgFlow12.Get(), 0);
+
+        // Verify WASD release braking decay via RawInputManager + TranslationEstimator
+        RawInputManager rawMove12;
+        TranslationEstimator transEst12;
+        std::vector<float> flatDepth12(80 * 45, 0.5f);
+        std::array<DenseFlowGridSample, ReprojectionPipeline::kDenseGridCount> unitSamples12{};
+        for (uint32_t r = 0; r < 9; ++r) {
+            for (uint32_t c = 0; c < 16; ++c) {
+                auto& s = unitSamples12[r * 16 + c];
+                s.u = (c + 0.5f) / 16.0f;
+                s.v = (r + 0.5f) / 9.0f;
+                s.flowUvX = 0.02f;
+                s.flowUvY = 0.0f;
+                s.confidence = 0.9f;
+            }
+        }
+        transEst12.UpdateFromFrameFlow(unitSamples12.data(), unitSamples12.size(), flatDepth12, 80, 45, 0.033f, false);
+        const int64_t qHold = QpcNow();
+        rawMove12.InjectSyntheticMoveKeys(RawInputManager::kMoveKeyD, qHold);
+        const MoveInputState stHold = rawMove12.QueryMoveState(qHold + MsToQpc(4.0));
+        const Translation3D predHold = transEst12.PredictExtrapolation(0.016f, 0.033f, 0.85f, 10.0f, stHold, false);
+        rawMove12.InjectSyntheticMoveKeys(0, qHold + MsToQpc(5.0));
+        const MoveInputState stRelEarly = rawMove12.QueryMoveState(qHold + MsToQpc(9.0));
+        const MoveInputState stRelLate = rawMove12.QueryMoveState(qHold + MsToQpc(35.0));
+        const Translation3D predRelEarly = transEst12.PredictExtrapolation(0.016f, 0.033f, 0.85f, 10.0f, stRelEarly, false);
+        const Translation3D predRelLate = transEst12.PredictExtrapolation(0.016f, 0.033f, 0.85f, 10.0f, stRelLate, false);
+
+        const bool brakeOk = stHold.wasdActive && !stRelEarly.wasdActive &&
+                               (std::abs(predRelEarly.tx) < std::abs(predHold.tx)) &&
+                               (std::abs(predRelLate.tx) < std::abs(predRelEarly.tx) * 0.25f);
+
+        if (pillarErrPx >= 1.0f || hudFlowPx >= 0.10f || bestDenseFlowMs12 <= 0.0f || bestDenseFlowMs12 >= 0.80f || !brakeOk) {
+            AW_LOG_ERROR("FAIL: Test 12 DenseResidualFlow failed (pillarErr=%.3fpx, hudFlow=%.3fpx, gpuMs=%.4f, brakeOk=%d)",
+                         pillarErrPx, hudFlowPx, bestDenseFlowMs12, brakeOk ? 1 : 0);
+            return 1;
+        }
+        AW_LOG_INFO("[PASS] Test 12: DenseResidualFlow pillarErr=%.3fpx (<1.0), HUDflow=%.3fpx (<0.1), GPU=%.4fms (<0.8), WASD brake decayed %.4f->%.4f->%.5f.",
+                    pillarErrPx, hudFlowPx, bestDenseFlowMs12, predHold.tx, predRelEarly.tx, predRelLate.tx);
+    }
+
+    // Test 13: TranslationEstimator IRLS + 2.5D Depth Warp & Disocclusion + ONNX DirectML Inference
+    {
+        // 13A: TranslationEstimator recovers (tx=0.06, ty=-0.02, tz=0.08) with 15% outliers
+        const uint32_t dW = 336, dH = 196;
+        std::vector<float> synthDepth(dW * dH, 0.4f);
+        for (uint32_t y = 0; y < dH; ++y) {
+            for (uint32_t x = 0; x < dW; ++x) {
+                const float fx = static_cast<float>(x) / static_cast<float>(dW);
+                const float fy = static_cast<float>(y) / static_cast<float>(dH);
+                synthDepth[y * dW + x] = std::clamp(0.18f + 0.72f * (0.5f + 0.5f * std::sin(fx * 5.0f) * std::cos(fy * 4.0f)), 0.05f, 0.95f);
+            }
+        }
+        const float trueTx = 0.06f, trueTy = -0.02f, trueTz = 0.08f;
+        std::array<DenseFlowGridSample, ReprojectionPipeline::kDenseGridCount> flowSamples13{};
+        for (size_t i = 0; i < flowSamples13.size(); ++i) {
+            const uint32_t c = static_cast<uint32_t>(i % 16);
+            const uint32_t r = static_cast<uint32_t>(i / 16);
+            const float u = (static_cast<float>(c) + 0.5f) / 16.0f;
+            const float v = (static_cast<float>(r) + 0.5f) / 9.0f;
+            const uint32_t px = std::min(dW - 1, static_cast<uint32_t>(u * dW));
+            const uint32_t py = std::min(dH - 1, static_cast<uint32_t>(v * dH));
+            const float invD = synthDepth[py * dW + px];
+            const float xn = u * 2.0f - 1.0f;
+            const float yn = 1.0f - v * 2.0f;
+            flowSamples13[i].u = u;
+            flowSamples13[i].v = v;
+            flowSamples13[i].flowUvX = 0.5f * (trueTx - xn * trueTz) * invD;
+            flowSamples13[i].flowUvY = -0.5f * (trueTy - yn * trueTz) * invD; // Screen v points down (dNdcY = -2*dV)
+            flowSamples13[i].confidence = 0.9f;
+            if ((i % 7) == 0) { // ~15% gross outliers
+                flowSamples13[i].flowUvX += 0.14f;
+                flowSamples13[i].flowUvY -= 0.09f;
+            }
+        }
+        uint32_t inliers13 = 0;
+        const Translation3D estT = TranslationEstimator::SolveFrameTranslation(
+            flowSamples13.data(), flowSamples13.size(), synthDepth, dW, dH, inliers13);
+        const float errTx = std::abs(estT.tx - trueTx);
+        const float errTy = std::abs(estT.ty - trueTy);
+        const float errTz = std::abs(estT.tz - trueTz);
+        if (errTx > 0.004f || errTy > 0.004f || errTz > 0.004f || inliers13 < 90) {
+            AW_LOG_ERROR("FAIL: Test 13A TranslationEstimator failed: est=(%.4f,%.4f,%.4f) true=(%.4f,%.4f,%.4f) inliers=%u",
+                         estT.tx, estT.ty, estT.tz, trueTx, trueTy, trueTz, inliers13);
+            return 1;
+        }
+
+        // 13B: Upload near pillar (0.90) vs far wall (0.15) depth map and verify 2.5D parallax + Pull-Push 0 black pixels
+        std::vector<uint32_t> scene13B(W * H, 0);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool pillar = (x >= 260 && x < 340 && y >= 70 && y < 300);
+                if (pillar) {
+                    const uint8_t stripe = ((y / 12) & 1) ? 230 : 170;
+                    scene13B[y * W + x] = (0xFFu << 24) | (static_cast<uint32_t>(stripe) << 16) | (90u << 8) | 40u;
+                } else {
+                    const uint8_t chk = (((x / 20) + (y / 20)) & 1) ? 140 : 85;
+                    scene13B[y * W + x] = (0xFFu << 24) | (40u << 16) | (static_cast<uint32_t>(chk) << 8) | 185u;
+                }
+            }
+        }
+        D3D11_TEXTURE2D_DESC td13{};
+        td13.Width = W; td13.Height = H; td13.MipLevels = 1; td13.ArraySize = 1;
+        td13.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td13.SampleDesc.Count = 1;
+        td13.Usage = D3D11_USAGE_DEFAULT; td13.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init13{ scene13B.data(), W * 4u, 0 };
+        ComPtr<ID3D11Texture2D> tex13B;
+        dx.Device()->CreateTexture2D(&td13, &init13, &tex13B);
+
+        std::vector<float> pillarDepth(dW * dH, 0.15f);
+        for (uint32_t y = 0; y < dH; ++y) {
+            for (uint32_t x = 0; x < dW; ++x) {
+                const uint32_t fx = (x * W) / dW;
+                const uint32_t fy = (y * H) / dH;
+                if (fx >= 260 && fx < 340 && fy >= 70 && fy < 300) {
+                    pillarDepth[y * dW + x] = 0.90f;
+                }
+            }
+        }
+
+        AsyncWarpConfig cfg13{};
+        cfg13.motionMode = MotionReprojectionMode::Async25DDepth;
+        cfg13.edgeFillMode = EdgeFillMode::PullPushInpaint;
+        cfg13.debugView = DebugViewMode::FinalOutput;
+        cfg13.hudMaskEnabled = false;
+        cfg13.historyCacheEnabled = false;
+        cfg13.disocclusionThreshold = 0.18f;
+        cfg13.extrapolationStrength = 1.0f;
+
+        pipeline.ClearHistoryCache(dx.Context());
+        pipeline.ProcessNewGameFrame(dx.Context(), tex13B.Get(), 0, 0, QpcNow() - MsToQpc(33.3), QpcNow(), 0.033f, cfg13, uvBounds, 0.022f, &profiler);
+        if (!pipeline.UploadDepthMapFloatForTest(dx.Context(), pillarDepth.data(), dW, dH)) {
+            AW_LOG_ERROR("FAIL: Test 13B UploadDepthMapFloatForTest failed");
+            return 1;
+        }
+
+        D3D11_TEXTURE2D_DESC outDesc13{};
+        outDesc13.Width = W; outDesc13.Height = H; outDesc13.MipLevels = 1; outDesc13.ArraySize = 1;
+        outDesc13.Format = DXGI_FORMAT_B8G8R8A8_UNORM; outDesc13.SampleDesc.Count = 1;
+        outDesc13.Usage = D3D11_USAGE_DEFAULT; outDesc13.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> outTex13;
+        ComPtr<ID3D11RenderTargetView> outRtv13;
+        dx.Device()->CreateTexture2D(&outDesc13, nullptr, &outTex13);
+        dx.Device()->CreateRenderTargetView(outTex13.Get(), nullptr, &outRtv13);
+        D3D11_TEXTURE2D_DESC stgDesc13 = outDesc13;
+        stgDesc13.Usage = D3D11_USAGE_STAGING; stgDesc13.BindFlags = 0; stgDesc13.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> stgOut13;
+        dx.Device()->CreateTexture2D(&stgDesc13, nullptr, &stgOut13);
+
+        pipeline.RenderReprojected(
+            dx.Context(), outRtv13.Get(), W, H,
+            0.0f, 0.0f, 0.0f, 0.0f, QpcNow(),
+            cfg13, uvBounds, &profiler,
+            Translation3D{ 0.04f, 0.0f, 0.0f }, 1.0f, true);
+        dx.Context()->CopyResource(stgOut13.Get(), outTex13.Get());
+        dx.Context()->Flush();
+
+        D3D11_MAPPED_SUBRESOURCE map13{};
+        dx.Context()->Map(stgOut13.Get(), 0, D3D11_MAP_READ, 0, &map13);
+        uint32_t blackPx13 = 0;
+        for (uint32_t y = 0; y < H; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(map13.pData) + y * map13.RowPitch);
+            for (uint32_t x = 0; x < W; ++x) {
+                if ((row[x] & 0x00FFFFFFu) == 0u) ++blackPx13;
+            }
+        }
+        // Sample just left of the original pillar edge (x=250, y=180): high invDepth=0.90 shifted left ~22 px -> red/orange pillar!
+        const auto* midRow13 = reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(map13.pData) + 180u * map13.RowPitch);
+        const uint32_t shiftedPillarPx = midRow13[250];
+        dx.Context()->Unmap(stgOut13.Get(), 0);
+        const int pR = static_cast<int>((shiftedPillarPx >> 16) & 0xFFu);
+        const int pB = static_cast<int>(shiftedPillarPx & 0xFFu);
+        if (blackPx13 > 0 || pR <= pB) {
+            AW_LOG_ERROR("FAIL: Test 13B 2.5D depth warp failed (blackPx=%u, px@(250,180) R=%d B=%d)", blackPx13, pR, pB);
+            return 1;
+        }
+
+        // 13C: Real ONNX Runtime + DirectML Depth Anything V2 Small inference test
+        DepthEstimator depthEst13;
+        if (!depthEst13.Initialize(0) || !depthEst13.IsReady()) {
+            AW_LOG_ERROR("FAIL: Test 13C DepthEstimator::Initialize failed: %s", depthEst13.StatusString().c_str());
+            return 1;
+        }
+
+        const uint32_t inW13 = 336, inH13 = 196;
+        std::vector<uint8_t> roomBgra(inW13 * inH13 * 4u, 0);
+        for (uint32_t y = 0; y < inH13; ++y) {
+            const float ny = (static_cast<float>(y) / static_cast<float>(inH13)) * 2.0f - 1.0f;
+            for (uint32_t x = 0; x < inW13; ++x) {
+                const float nx = (static_cast<float>(x) / static_cast<float>(inW13)) * 2.0f - 1.0f;
+                const bool inClosePillar = (x >= 128 && x < 208 && y >= 24 && y < 180);
+                uint8_t r = 0, g = 0, b = 0;
+                if (inClosePillar) {
+                    // Close textured foreground column with strong shading & clear vertical edges
+                    const float shade = 0.65f + 0.35f * std::cos((static_cast<float>(x) - 168.0f) * 0.045f);
+                    const bool band = ((y / 14) & 1) != 0;
+                    r = static_cast<uint8_t>(std::clamp((band ? 210.0f : 165.0f) * shade, 0.0f, 255.0f));
+                    g = static_cast<uint8_t>(std::clamp((band ? 130.0f : 95.0f) * shade, 0.0f, 255.0f));
+                    b = static_cast<uint8_t>(std::clamp((band ? 60.0f : 45.0f) * shade, 0.0f, 255.0f));
+                } else {
+                    // Perspective corridor converging to dark far center
+                    const float dist = std::clamp(std::sqrt(nx * nx + ny * ny), 0.05f, 1.3f);
+                    const float grid = ((((x * 16 / std::max(8, static_cast<int>(dist * 100.0f))) + (y / 12)) & 1) ? 1.15f : 0.85f);
+                    const float lum = std::clamp(0.18f + 0.55f * dist * grid, 0.08f, 0.92f);
+                    r = static_cast<uint8_t>(lum * 130.0f);
+                    g = static_cast<uint8_t>(lum * 160.0f);
+                    b = static_cast<uint8_t>(lum * 210.0f);
+                }
+                const size_t idx = (y * inW13 + x) * 4u;
+                roomBgra[idx + 0] = b;
+                roomBgra[idx + 1] = g;
+                roomBgra[idx + 2] = r;
+                roomBgra[idx + 3] = 255;
+            }
+        }
+
+        std::vector<float> outDepth13;
+        uint32_t outDW13 = 0, outDH13 = 0;
+        float coldInferMs13 = 0.0f;
+        if (!depthEst13.InferSyncForTest(roomBgra.data(), inW13, inH13, inW13 * 4u, outDepth13, outDW13, outDH13, coldInferMs13)) {
+            AW_LOG_ERROR("FAIL: Test 13C InferSyncForTest failed: %s", depthEst13.StatusString().c_str());
+            return 1;
+        }
+        double warmSumMs13 = 0.0;
+        constexpr int kWarmRuns13 = 10;
+        for (int r = 0; r < kWarmRuns13; ++r) {
+            float wMs = 0.0f;
+            if (!depthEst13.InferSyncForTest(roomBgra.data(), inW13, inH13, inW13 * 4u, outDepth13, outDW13, outDH13, wMs)) {
+                AW_LOG_ERROR("FAIL: Test 13C warm InferSyncForTest #%d failed", r);
+                return 1;
+            }
+            warmSumMs13 += wMs;
+        }
+        const float warmAvgMs13 = static_cast<float>(warmSumMs13 / kWarmRuns13);
+
+        bool anyNan13 = false;
+        double sumNear = 0.0, sumFar = 0.0;
+        uint32_t cntNear = 0, cntFar = 0;
+        for (uint32_t y = 0; y < outDH13; ++y) {
+            for (uint32_t x = 0; x < outDW13; ++x) {
+                const float d = outDepth13[y * outDW13 + x];
+                if (!std::isfinite(d)) anyNan13 = true;
+                if (x >= (outDW13 * 140) / 336 && x < (outDW13 * 196) / 336 &&
+                    y >= (outDH13 * 60) / 196 && y < (outDH13 * 160) / 196) {
+                    sumNear += d;
+                    ++cntNear;
+                } else if ((x < (outDW13 * 70) / 336 || x >= (outDW13 * 266) / 336) &&
+                           y >= (outDH13 * 60) / 196 && y < (outDH13 * 130) / 196) {
+                    sumFar += d;
+                    ++cntFar;
+                }
+            }
+        }
+        const double meanNear = sumNear / std::max(1u, cntNear);
+        const double meanFar = sumFar / std::max(1u, cntFar);
+        depthEst13.Shutdown();
+
+        if (anyNan13 || coldInferMs13 <= 0.0f || warmAvgMs13 >= 10.0f || meanNear <= meanFar) {
+            AW_LOG_ERROR("FAIL: Test 13C ONNX DirectML depth check failed (nan=%d, coldMs=%.2f, warmAvgMs=%.2f, near=%.3f, far=%.3f)",
+                         anyNan13 ? 1 : 0, coldInferMs13, warmAvgMs13, meanNear, meanFar);
+            return 1;
+        }
+        AW_LOG_INFO("[PASS] Test 13: TransEst err=(%.4f,%.4f,%.4f) | 2.5D warp 0 blackPx | DirectML Depth Anything V2 cold=%.2f ms, warmAvg(10)=%.2f ms (<10 ms) (near=%.3f > far=%.3f).",
+                    errTx, errTy, errTz, coldInferMs13, warmAvgMs13, meanNear, meanFar);
+    }
+
     profiler.Shutdown();
     pipeline.Shutdown();
     dx.Shutdown();
@@ -912,6 +1495,102 @@ int RunSmokeAttach(const std::string& titleSubstr, double durationSec) {
     }
 
     AW_LOG_INFO("=== LIVE SMOKE ATTACH PASSED ===");
+    return 0;
+}
+
+// ---------- DirectML Depth Profiling Mode (--profile-depth [--model path] [--dims WxH] [--lock-dims] [--graph-capture]) ----------
+int RunDepthProfile(
+    const std::string& modelPathUtf8,
+    uint32_t targetW,
+    uint32_t targetH,
+    bool lockDims,
+    bool graphCapture) {
+
+    AttachConsoleIfPresent();
+    Logger::Instance().SetMirrorToStdout(true);
+    AW_LOG_INFO("=== AsyncWarp DirectML Depth Profiler (%ux%u, lockDims=%d, graphCapture=%d) ===",
+                targetW, targetH, lockDims ? 1 : 0, graphCapture ? 1 : 0);
+
+    std::wstring modelW;
+    if (!modelPathUtf8.empty()) {
+        int len = MultiByteToWideChar(CP_UTF8, 0, modelPathUtf8.c_str(), -1, nullptr, 0);
+        if (len > 1) {
+            modelW.resize(static_cast<size_t>(len - 1));
+            MultiByteToWideChar(CP_UTF8, 0, modelPathUtf8.c_str(), -1, modelW.data(), len);
+        }
+    }
+
+    DepthInitOptions opts{};
+    opts.enableOrtProfiling = true;
+    opts.lockFreeDims = lockDims;
+    opts.enableGraphCapture = graphCapture;
+    opts.targetW = targetW;
+    opts.targetH = targetH;
+    opts.profilePrefix = L"ort_depth_profile";
+
+    DepthEstimator depth;
+    if (!depth.InitializeWithOptions(0, modelW, opts) || !depth.IsReady()) {
+        AW_LOG_ERROR("DepthEstimator init failed: %s", depth.StatusString().c_str());
+        return 1;
+    }
+
+    const uint32_t inW = 336, inH = 196;
+    std::vector<uint8_t> roomBgra(inW * inH * 4u, 0);
+    for (uint32_t y = 0; y < inH; ++y) {
+        const float ny = (static_cast<float>(y) / static_cast<float>(inH)) * 2.0f - 1.0f;
+        for (uint32_t x = 0; x < inW; ++x) {
+            const float nx = (static_cast<float>(x) / static_cast<float>(inW)) * 2.0f - 1.0f;
+            const bool pillar = (x >= 128 && x < 208 && y >= 24 && y < 180);
+            const size_t idx = (y * inW + x) * 4u;
+            if (pillar) {
+                roomBgra[idx + 0] = 50; roomBgra[idx + 1] = 110; roomBgra[idx + 2] = 195; roomBgra[idx + 3] = 255;
+            } else {
+                const float dist = std::clamp(std::sqrt(nx * nx + ny * ny), 0.1f, 1.3f);
+                const uint8_t v = static_cast<uint8_t>(std::clamp(40.0f + dist * 130.0f, 0.0f, 255.0f));
+                roomBgra[idx + 0] = v; roomBgra[idx + 1] = v; roomBgra[idx + 2] = v; roomBgra[idx + 3] = 255;
+            }
+        }
+    }
+
+    std::vector<float> outD;
+    uint32_t outW = 0, outH = 0;
+    float coldMs = 0.0f;
+    depth.InferSyncForTest(roomBgra.data(), inW, inH, inW * 4u, outD, outW, outH, coldMs);
+    const DepthPhaseTimings coldP = depth.LastPhaseTimings();
+    AW_LOG_INFO("Cold run #0: total=%.2f ms (pre=%.2f, ort=%.2f, post=%.2f)",
+                coldMs, coldP.preprocessMs, coldP.ortRunMs, coldP.postprocessMs);
+
+    double sumTot = 0.0, sumPre = 0.0, sumOrt = 0.0, sumPost = 0.0;
+    constexpr int kWarmRuns = 10;
+    for (int r = 0; r < kWarmRuns; ++r) {
+        float ms = 0.0f;
+        depth.InferSyncForTest(roomBgra.data(), inW, inH, inW * 4u, outD, outW, outH, ms);
+        const DepthPhaseTimings p = depth.LastPhaseTimings();
+        sumTot += ms; sumPre += p.preprocessMs; sumOrt += p.ortRunMs; sumPost += p.postprocessMs;
+        AW_LOG_INFO("Warm run #%d: total=%.2f ms (pre=%.2f, ort=%.2f, post=%.2f)",
+                    r + 1, ms, p.preprocessMs, p.ortRunMs, p.postprocessMs);
+    }
+
+    double sumNear = 0.0, sumFar = 0.0;
+    uint32_t cntNear = 0, cntFar = 0;
+    for (uint32_t y = 0; y < outH; ++y) {
+        for (uint32_t x = 0; x < outW; ++x) {
+            const float d = outD[y * outW + x];
+            if (x >= (outW * 140) / 336 && x < (outW * 196) / 336 && y >= (outH * 60) / 196 && y < (outH * 160) / 196) {
+                sumNear += d; ++cntNear;
+            } else if ((x < (outW * 70) / 336 || x >= (outW * 266) / 336) && y >= (outH * 60) / 196 && y < (outH * 130) / 196) {
+                sumFar += d; ++cntFar;
+            }
+        }
+    }
+    const std::string profFile = depth.EndProfiling();
+    depth.Shutdown();
+
+    AW_LOG_INFO("Warm Avg (%d runs): total=%.2f ms (pre=%.2f, ort=%.2f, post=%.2f) | near=%.3f far=%.3f | profile=%s",
+                kWarmRuns,
+                sumTot / kWarmRuns, sumPre / kWarmRuns, sumOrt / kWarmRuns, sumPost / kWarmRuns,
+                sumNear / (std::max)(1u, cntNear), sumFar / (std::max)(1u, cntFar),
+                profFile.c_str());
     return 0;
 }
 
@@ -1083,11 +1762,39 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (argv) LocalFree(argv);
 
     bool sweepMode = false;
-    std::string sweepOutDir = "bench_results";
+    bool profileDepthMode = false;
+    std::string profileModel;
+    uint32_t profileW = 336, profileH = 196;
+    bool profileLockDims = false;
+    bool profileGraphCap = false;
+    std::string sweepOutDir = "bench_results/phase7";
 
     for (size_t i = 1; i < argsUtf8.size(); ++i) {
         if (argsUtf8[i] == "--self-test") {
             return RunSelfTest();
+        }
+        if (argsUtf8[i] == "--profile-depth") {
+            profileDepthMode = true;
+            continue;
+        }
+        if (argsUtf8[i] == "--lock-dims") {
+            profileLockDims = true;
+            continue;
+        }
+        if (argsUtf8[i] == "--graph-capture") {
+            profileGraphCap = true;
+            continue;
+        }
+        if (argsUtf8[i] == "--dims" && i + 1 < argsUtf8.size()) {
+            unsigned int tw = 0, th = 0;
+            if (sscanf_s(argsUtf8[++i].c_str(), "%ux%u", &tw, &th) == 2 && tw >= 56 && th >= 56) {
+                profileW = tw; profileH = th;
+            }
+            continue;
+        }
+        if (argsUtf8[i] == "--model" && i + 1 < argsUtf8.size()) {
+            profileModel = argsUtf8[++i];
+            continue;
         }
         if (argsUtf8[i] == "--smoke-attach" && i + 1 < argsUtf8.size()) {
             double sec = 3.0;
@@ -1102,6 +1809,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         if (argsUtf8[i] == "--sweep-dir" && i + 1 < argsUtf8.size()) {
             sweepOutDir = argsUtf8[++i];
         }
+    }
+
+    if (profileDepthMode) {
+        return RunDepthProfile(profileModel, profileW, profileH, profileLockDims, profileGraphCap);
     }
 
     if (sweepMode) {
@@ -1271,9 +1982,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             actions);
 
         if (actions.requestRunBenchmark && ui.selectedTargetHwnd && engine.IsAttached()) {
-            std::string defaultBenchDir = "bench_results";
+            std::string defaultBenchDir = "bench_results/phase7";
 #ifdef ASYNCWARP_SOURCE_SHADERS_DIR
-            defaultBenchDir = WindowEnumerator::WideToUtf8(ASYNCWARP_SOURCE_SHADERS_DIR) + "/../bench_results";
+            defaultBenchDir = WindowEnumerator::WideToUtf8(ASYNCWARP_SOURCE_SHADERS_DIR) + "/../bench_results/phase7";
 #endif
             startBenchmark(ui.selectedTargetHwnd, defaultBenchDir);
         }

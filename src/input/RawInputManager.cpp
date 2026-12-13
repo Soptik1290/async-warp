@@ -103,13 +103,18 @@ void RawInputManager::ThreadMain() {
         return;
     }
 
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01; // Generic Desktop Controls
-    rid.usUsage = 0x02;     // Mouse
-    rid.dwFlags = RIDEV_INPUTSINK;
-    rid.hwndTarget = m_hwnd;
+    RAWINPUTDEVICE rids[2]{};
+    rids[0].usUsagePage = 0x01; // Generic Desktop Controls
+    rids[0].usUsage = 0x02;     // Mouse
+    rids[0].dwFlags = RIDEV_INPUTSINK;
+    rids[0].hwndTarget = m_hwnd;
 
-    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+    rids[1].usUsagePage = 0x01; // Generic Desktop Controls
+    rids[1].usUsage = 0x06;     // Keyboard
+    rids[1].dwFlags = RIDEV_INPUTSINK;
+    rids[1].hwndTarget = m_hwnd;
+
+    if (!RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE))) {
         AW_LOG_ERROR("RawInputManager: RegisterRawInputDevices failed (%lu)", GetLastError());
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
@@ -127,9 +132,11 @@ void RawInputManager::ThreadMain() {
     }
 
     // Unregister raw input
-    rid.dwFlags = RIDEV_REMOVE;
-    rid.hwndTarget = nullptr;
-    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    rids[0].dwFlags = RIDEV_REMOVE;
+    rids[0].hwndTarget = nullptr;
+    rids[1].dwFlags = RIDEV_REMOVE;
+    rids[1].hwndTarget = nullptr;
+    RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE));
 
     if (m_hwnd && IsWindow(m_hwnd)) {
         DestroyWindow(m_hwnd);
@@ -171,19 +178,74 @@ void RawInputManager::HandleRawInput(HRAWINPUT hRawInput) noexcept {
     }
 
     const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer);
-    if (raw->header.dwType != RIM_TYPEMOUSE) {
+    if (raw->header.dwType == RIM_TYPEMOUSE) {
+        const RAWMOUSE& m = raw->data.mouse;
+        // Only accumulate relative mouse motion (ignore absolute touch/tablet coordinates)
+        if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (m.lLastX != 0 || m.lLastY != 0)) {
+            PushPacket(QpcNow(), static_cast<int32_t>(m.lLastX), static_cast<int32_t>(m.lLastY));
+        }
         return;
     }
 
-    const RAWMOUSE& m = raw->data.mouse;
-    // Only accumulate relative mouse motion (ignore absolute touch/tablet coordinates)
-    if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) {
-        return;
+    if (raw->header.dwType == RIM_TYPEKEYBOARD) {
+        const RAWKEYBOARD& kb = raw->data.keyboard;
+        uint32_t bit = 0;
+        switch (kb.VKey) {
+        case 'W': case VK_UP:    bit = kMoveKeyW; break;
+        case 'S': case VK_DOWN:  bit = kMoveKeyS; break;
+        case 'A': case VK_LEFT:  bit = kMoveKeyA; break;
+        case 'D': case VK_RIGHT: bit = kMoveKeyD; break;
+        case VK_SPACE:           bit = kMoveKeyJump; break;
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+                                 bit = kMoveKeyCrouch; break;
+        default: break;
+        }
+        if (bit != 0) {
+            const bool isBreak = (kb.Flags & RI_KEY_BREAK) != 0;
+            const uint32_t cur = m_keyMask.load(std::memory_order_relaxed);
+            const uint32_t next = isBreak ? (cur & ~bit) : (cur | bit);
+            if (next != cur) {
+                ApplyMoveKeyMask(next, QpcNow());
+            }
+        }
     }
+}
 
-    if (m.lLastX != 0 || m.lLastY != 0) {
-        PushPacket(QpcNow(), static_cast<int32_t>(m.lLastX), static_cast<int32_t>(m.lLastY));
+void RawInputManager::ApplyMoveKeyMask(uint32_t newMask, int64_t qpc) noexcept {
+    constexpr uint32_t kWasdBits = kMoveKeyW | kMoveKeyS | kMoveKeyA | kMoveKeyD;
+    const uint32_t prevMask = m_keyMask.exchange(newMask, std::memory_order_acq_rel);
+    const bool wasWasd = (prevMask & kWasdBits) != 0;
+    const bool nowWasd = (newMask & kWasdBits) != 0;
+    if (!wasWasd && nowWasd) {
+        m_lastMovePressQpc.store(qpc, std::memory_order_release);
+    } else if (wasWasd && !nowWasd) {
+        m_lastMoveReleaseQpc.store(qpc, std::memory_order_release);
     }
+}
+
+void RawInputManager::InjectSyntheticMoveKeys(uint32_t keyMask, int64_t qpc) noexcept {
+    ApplyMoveKeyMask(keyMask, qpc);
+}
+
+MoveInputState RawInputManager::QueryMoveState(int64_t nowQpc) const noexcept {
+    if (nowQpc <= 0) nowQpc = QpcNow();
+    const uint32_t mask = m_keyMask.load(std::memory_order_acquire);
+    const int64_t pressQpc = m_lastMovePressQpc.load(std::memory_order_acquire);
+    const int64_t releaseQpc = m_lastMoveReleaseQpc.load(std::memory_order_acquire);
+
+    MoveInputState s{};
+    s.moveAxisX = static_cast<int8_t>(((mask & kMoveKeyD) ? 1 : 0) - ((mask & kMoveKeyA) ? 1 : 0));
+    s.moveAxisZ = static_cast<int8_t>(((mask & kMoveKeyW) ? 1 : 0) - ((mask & kMoveKeyS) ? 1 : 0));
+    s.jumpHeld = (mask & kMoveKeyJump) != 0;
+    s.crouchHeld = (mask & kMoveKeyCrouch) != 0;
+    s.wasdActive = (mask & (kMoveKeyW | kMoveKeyS | kMoveKeyA | kMoveKeyD)) != 0;
+    if (pressQpc > 0 && nowQpc >= pressQpc) {
+        s.msSinceMoveKeyPressed = static_cast<float>(QpcToMs(nowQpc - pressQpc));
+    }
+    if (releaseQpc > 0 && nowQpc >= releaseQpc) {
+        s.msSinceMoveKeyReleased = static_cast<float>(QpcToMs(nowQpc - releaseQpc));
+    }
+    return s;
 }
 
 void RawInputManager::PushPacket(int64_t qpc, int32_t dx, int32_t dy) noexcept {

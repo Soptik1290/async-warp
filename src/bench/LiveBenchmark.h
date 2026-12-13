@@ -17,6 +17,7 @@ struct SweepPreset {
 
 struct SweepRowResult {
     std::string presetName;
+    std::string motionMode;
     std::string presentMode;
     bool lateLatching = false;
     std::string timestampSource;
@@ -38,11 +39,15 @@ struct SweepRowResult {
     float snapErrSignedPx = 0.0f;
     float snapErrRmsPx = 0.0f;
     float snapErrPhaseARmsPx = 0.0f;
+    float snapErrPhaseCRmsPx = 0.0f;
+    float snapErrPhaseDRmsPx = 0.0f;
     float flowAcceptRatio = 0.0f;
 
     float gpuWarpMs = 0.0f;
     float gpuInpaintMs = 0.0f;
     float gpuFlowMs = 0.0f;
+    float gpuDenseFlowMs = 0.0f;
+    float depthInferMs = 0.0f;
     float blackBorderPct = 0.0f;
 };
 

@@ -18,6 +18,8 @@ namespace {
 #endif
 
 struct KeyReleaseGuard {
+    bool wHeld = false;
+    bool sHeld = false;
     bool aHeld = false;
     bool dHeld = false;
 
@@ -27,6 +29,18 @@ struct KeyReleaseGuard {
         inp.ki.wScan = scanCode;
         inp.ki.dwFlags = KEYEVENTF_SCANCODE | (down ? 0u : KEYEVENTF_KEYUP);
         SendInput(1, &inp, sizeof(INPUT));
+    }
+
+    void SetW(bool down) {
+        if (wHeld == down) return;
+        SendScanKey(0x11, down);
+        wHeld = down;
+    }
+
+    void SetS(bool down) {
+        if (sHeld == down) return;
+        SendScanKey(0x1F, down);
+        sHeld = down;
     }
 
     void SetA(bool down) {
@@ -41,9 +55,15 @@ struct KeyReleaseGuard {
         dHeld = down;
     }
 
-    ~KeyReleaseGuard() {
+    void ReleaseAll() {
+        SetW(false);
+        SetS(false);
         SetA(false);
         SetD(false);
+    }
+
+    ~KeyReleaseGuard() {
+        ReleaseAll();
     }
 };
 
@@ -114,6 +134,15 @@ bool EnsureTargetFocusedAndLocked(HWND targetHwnd) {
     return true;
 }
 
+const char* MotionModeStr(MotionReprojectionMode mm) {
+    switch (mm) {
+    case MotionReprojectionMode::Pure3DoF: return "Pure3DoF_WASDGuard";
+    case MotionReprojectionMode::DenseResidualFlow: return "DenseResidualFlow";
+    case MotionReprojectionMode::Async25DDepth: return "Async25D_AIDepth";
+    default: return "Unknown";
+    }
+}
+
 const char* PresentModeStr(PresentMode m) {
     return (m == PresentMode::AllowTearing) ? "AllowTearing" : "VSync";
 }
@@ -155,15 +184,18 @@ std::vector<SweepPreset> LiveBenchmark::BuildDefaultSweepMatrix(const AsyncWarpC
         c.warpMode = WarpMode::Perspective3DoF;
         c.horizontalFovDeg = 90.0f;
         c.presentMode = PresentMode::VSyncMonitorRefresh;
-        c.lateLatchingEnabled = true;
+        c.lateLatchingEnabled = false;
         c.timestampSource = TimestampSource::WgcSystemRelativeTime;
         c.samplingMode = SamplingMode::CatmullRom5Tap;
         c.hudMaskEnabled = true;
-        c.hudMaskThreshold = 0.55f;
+        c.hudMaskThreshold = 0.50f;
         c.historyCacheEnabled = true;
         c.edgeFillMode = EdgeFillMode::PullPushInpaint;
         c.strafeCompEnabled = false;
         c.strafeCompStrength = 0.35f;
+        c.extrapolationStrength = 0.85f;
+        c.wasdBrakeMs = 10.0f;
+        c.disocclusionThreshold = 0.18f;
         c.autoCalibrateSensitivity = true;
         c.freezeCalibration = false;
         c.autoCalibrateLatency = true;
@@ -179,58 +211,18 @@ std::vector<SweepPreset> LiveBenchmark::BuildDefaultSweepMatrix(const AsyncWarpC
 
     {
         auto c = makeBase();
-        list.push_back({ "01_VSync_LatchON_SysRel_Catmull_HUD_Inpaint_FOV90", c });
+        c.motionMode = MotionReprojectionMode::Pure3DoF;
+        list.push_back({ "Mode1_3DoF_WASDGuard", c });
     }
     {
         auto c = makeBase();
-        c.lateLatchingEnabled = false;
-        list.push_back({ "02_VSync_LatchOFF_FOV90", c });
+        c.motionMode = MotionReprojectionMode::DenseResidualFlow;
+        list.push_back({ "Mode2_DenseResidualFlow", c });
     }
     {
         auto c = makeBase();
-        c.presentMode = PresentMode::AllowTearing;
-        c.tearingTargetFps = 240;
-        c.lateLatchingEnabled = false;
-        list.push_back({ "03_Tearing240_LatchOFF_FOV90", c });
-    }
-    {
-        auto c = makeBase();
-        c.presentMode = PresentMode::AllowTearing;
-        c.tearingTargetFps = 360;
-        c.lateLatchingEnabled = false;
-        list.push_back({ "04_Tearing360_LatchOFF_FOV90", c });
-    }
-    {
-        auto c = makeBase();
-        c.timestampSource = TimestampSource::ArrivalQpc;
-        list.push_back({ "05_VSync_ArrivalQPC_FOV90", c });
-    }
-    {
-        auto c = makeBase();
-        c.samplingMode = SamplingMode::Bilinear;
-        list.push_back({ "06_VSync_Bilinear_FOV90", c });
-    }
-    {
-        auto c = makeBase();
-        c.strafeCompEnabled = true;
-        c.strafeCompStrength = 0.35f;
-        list.push_back({ "07_VSync_StrafeComp035_FOV90", c });
-    }
-    {
-        auto c = makeBase();
-        c.hudMaskEnabled = false;
-        c.historyCacheEnabled = false;
-        list.push_back({ "08_VSync_HudMaskOFF_FOV90", c });
-    }
-    {
-        auto c = makeBase();
-        c.edgeFillMode = EdgeFillMode::ClampedEdge;
-        list.push_back({ "09_VSync_ClampedEdge_FOV90", c });
-    }
-    {
-        auto c = makeBase();
-        c.horizontalFovDeg = 79.6f;
-        list.push_back({ "10_VSync_FovMismatch796", c });
+        c.motionMode = MotionReprojectionMode::Async25DDepth;
+        list.push_back({ "Mode3_Async25D_AIDepth", c });
     }
 
     return list;
@@ -281,6 +273,21 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         engine.ResetLatencyCalibration(8.0f);
         engine.RequestClearHudMask();
         engine.RequestClearHistoryCache();
+        if (preset.cfg.motionMode == MotionReprojectionMode::Async25DDepth) {
+            setStatus("Warming DirectML Depth model for " + preset.name + "...");
+            const int64_t waitStart = QpcNow();
+            while (QpcToSec(QpcNow() - waitStart) < 5.0 && !cancelFlag.load()) {
+                if (engine.GetTelemetry().depthReady) break;
+                Sleep(50);
+            }
+        }
+        if (idx == 0) {
+            const int64_t capWaitStart = QpcNow();
+            while (QpcToSec(QpcNow() - capWaitStart) < 4.0 && !cancelFlag.load()) {
+                if (engine.GetTelemetry().capturedGameFps >= 5.0f) break;
+                Sleep(50);
+            }
+        }
         Sleep(250);
 
         EnsureTargetFocusedAndLocked(targetHwnd);
@@ -291,10 +298,15 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         // Phase A (2.5 s): Smooth variable-speed yaw sweeps at 250 Hz (4 ms/tick)
         {
             const int totalTicks = 625;
+            bool dumpedHud = false;
             for (int t = 0; t < totalTicks && !cancelFlag.load(); ++t) {
                 const double sec = static_cast<double>(t) * 0.004;
                 const double vel = 5.0 * std::sin(2.6 * sec) + 2.8 * std::cos(6.3 * sec);
                 SendRelativeMouse(static_cast<int32_t>(std::lround(vel)), 0);
+                if (!dumpedHud && t == 500) {
+                    engine.RequestBackbufferDump(outDir + "/" + preset.name + "_hud.png");
+                    dumpedHud = true;
+                }
                 WaitHighResMs(hiResTimer, 4.0);
             }
         }
@@ -324,7 +336,7 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         // Phase C (2.0 s): Counter-strafe ('D' + look left, then 'A' + look right) at 250 Hz
         {
             const int totalTicks = 500;
-            bool dumpedStrafe = false;
+            bool dumpedCounter = false;
             for (int t = 0; t < totalTicks && !cancelFlag.load(); ++t) {
                 if (t < 250) {
                     keyGuard.SetA(false);
@@ -335,15 +347,51 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
                     keyGuard.SetA(true);
                     SendRelativeMouse(3, 0);
                 }
-                if (!dumpedStrafe && t == 175) {
-                    engine.RequestBackbufferDump(outDir + "/" + preset.name + "_strafe.png");
-                    dumpedStrafe = true;
+                if (!dumpedCounter && t == 175) {
+                    engine.RequestBackbufferDump(outDir + "/" + preset.name + "_counterstrafe.png");
+                    dumpedCounter = true;
                 }
                 WaitHighResMs(hiResTimer, 4.0);
             }
-            keyGuard.SetA(false);
-            keyGuard.SetD(false);
+            keyGuard.ReleaseAll();
         }
+        const TelemetrySnapshot phaseCSnap = engine.GetTelemetry();
+
+        // Phase D (2.5 s): Pure WASD strafe & forward/back past close pillars + sudden release brake
+        {
+            const int totalTicks = 625;
+            bool dumpedPillar = false;
+            bool dumpedStop = false;
+            for (int t = 0; t < totalTicks && !cancelFlag.load(); ++t) {
+                if (t < 250) {
+                    keyGuard.SetS(false);
+                    keyGuard.SetA(false);
+                    keyGuard.SetD(true);
+                    keyGuard.SetW(true);
+                } else if (t < 300) {
+                    keyGuard.ReleaseAll();
+                } else if (t < 550) {
+                    keyGuard.SetD(false);
+                    keyGuard.SetW(false);
+                    keyGuard.SetA(true);
+                    keyGuard.SetS(true);
+                } else {
+                    keyGuard.ReleaseAll();
+                }
+
+                if (!dumpedPillar && t == 220) {
+                    engine.RequestBackbufferDump(outDir + "/" + preset.name + "_strafe_pillar.png");
+                    dumpedPillar = true;
+                }
+                if (!dumpedStop && t == 265) { // ~60 ms after WASD release
+                    engine.RequestBackbufferDump(outDir + "/" + preset.name + "_strafe_stop.png");
+                    dumpedStop = true;
+                }
+                WaitHighResMs(hiResTimer, 4.0);
+            }
+            keyGuard.ReleaseAll();
+        }
+        const TelemetrySnapshot phaseDSnap = engine.GetTelemetry();
 
         Sleep(60);
         const BenchFrameStats benchStats = engine.EndBenchWindow();
@@ -351,6 +399,7 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
 
         SweepRowResult row{};
         row.presetName = preset.name;
+        row.motionMode = MotionModeStr(preset.cfg.motionMode);
         row.presentMode = PresentModeStr(preset.cfg.presentMode);
         row.lateLatching = preset.cfg.lateLatchingEnabled;
         row.timestampSource = TimestampStr(preset.cfg.timestampSource);
@@ -372,6 +421,8 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         row.snapErrSignedPx = endSnap.signedSnapErrorPx;
         row.snapErrRmsPx = endSnap.estimatedSnapErrorPx;
         row.snapErrPhaseARmsPx = phaseASnap.estimatedSnapErrorPx;
+        row.snapErrPhaseCRmsPx = phaseCSnap.estimatedSnapErrorPx;
+        row.snapErrPhaseDRmsPx = phaseDSnap.estimatedSnapErrorPx;
 
         const uint32_t acc = endSnap.calibration.acceptedSamples;
         const uint32_t rej = endSnap.calibration.rejectedOutliers;
@@ -382,12 +433,15 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
         row.gpuWarpMs = benchStats.gpuWarpAvgMs;
         row.gpuInpaintMs = benchStats.gpuInpaintAvgMs;
         row.gpuFlowMs = benchStats.gpuFlowAvgMs;
+        row.gpuDenseFlowMs = benchStats.gpuDenseFlowAvgMs;
+        row.depthInferMs = benchStats.depthInferAvgMs;
         row.blackBorderPct = benchStats.blackBorderPct;
 
-        AW_LOG_INFO("[Bench] %s -> %.1f Hz (P01=%.1f), Deg=%.5f (%.1f%%), Lat=%.2f ms, SnapRMS=%.2f px (PhA=%.2f px), FlowAcc=%.1f%%, BorderBlack=%.2f%%",
+        AW_LOG_INFO("[Bench] %s -> %.1f Hz (P01=%.1f), Deg=%.5f (%.1f%%), Lat=%.2f ms, RMS PhA=%.2f PhC=%.2f PhD=%.2f px, DenseFlow=%.3f ms, Depth=%.2f ms, Black=%.2f%%",
                     row.presetName.c_str(), row.overlayHzAvg, row.overlayHzP01,
                     row.calibDegPerCount, row.calibErrPct, row.autoLatencyMs,
-                    row.snapErrRmsPx, row.snapErrPhaseARmsPx, row.flowAcceptRatio, row.blackBorderPct);
+                    row.snapErrPhaseARmsPx, row.snapErrPhaseCRmsPx, row.snapErrPhaseDRmsPx,
+                    row.gpuDenseFlowMs, row.depthInferMs, row.blackBorderPct);
 
         results.push_back(row);
     }
@@ -399,21 +453,21 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
     // Write CSV
     {
         std::ofstream csv(outDir + "/sweep_results.csv");
-        csv << "ConfigPresetName,PresentMode,LateLatching,TimestampSource,SamplingFilter,HudMask,StrafeComp,EdgeFillMode,HorizontalFOV,"
+        csv << "ConfigPresetName,MotionMode,PresentMode,LateLatching,TimestampSource,SamplingFilter,HudMask,StrafeComp,EdgeFillMode,HorizontalFOV,"
                "OverlayHz_Avg,OverlayHz_P01,FrameTime_P99_ms,InputToScanoutAge_ms,LateLatchDelay_ms,"
-               "CalibDegPerCount,CalibErr_Pct,AutoLatency_ms,SnapErr_Signed_px,SnapErr_RMS_px,SnapErr_PhaseA_RMS_px,Flow_AcceptRatio,"
-               "GPU_Warp_ms,GPU_Inpaint_ms,GPU_Flow_ms,BlackBorderPixels_Pct\n";
+               "CalibDegPerCount,CalibErr_Pct,AutoLatency_ms,SnapErr_Signed_px,SnapErr_RMS_px,SnapErr_PhaseA_RMS_px,SnapErr_PhaseC_RMS_px,SnapErr_PhaseD_RMS_px,Flow_AcceptRatio,"
+               "GPU_Warp_ms,GPU_Inpaint_ms,GPU_Flow_ms,GPU_DenseFlow_ms,DepthInfer_ms,BlackBorderPixels_Pct\n";
         for (const auto& r : results) {
-            char line[1024];
+            char line[1280];
             snprintf(line, sizeof(line),
-                     "%s,%s,%d,%s,%s,%d,%.2f,%s,%.1f,%.2f,%.2f,%.3f,%.3f,%.3f,%.5f,%.2f,%.2f,%+.2f,%.2f,%.2f,%.1f,%.4f,%.4f,%.4f,%.2f\n",
-                     r.presetName.c_str(), r.presentMode.c_str(), r.lateLatching ? 1 : 0,
+                     "%s,%s,%s,%d,%s,%s,%d,%.2f,%s,%.1f,%.2f,%.2f,%.3f,%.3f,%.3f,%.5f,%.2f,%.2f,%+.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f\n",
+                     r.presetName.c_str(), r.motionMode.c_str(), r.presentMode.c_str(), r.lateLatching ? 1 : 0,
                      r.timestampSource.c_str(), r.samplingFilter.c_str(), r.hudMask ? 1 : 0,
                      r.strafeComp, r.edgeFillMode.c_str(), r.horizontalFov,
                      r.overlayHzAvg, r.overlayHzP01, r.frameTimeP99Ms, r.inputToScanoutAgeMs, r.lateLatchDelayMs,
                      r.calibDegPerCount, r.calibErrPct, r.autoLatencyMs,
-                     r.snapErrSignedPx, r.snapErrRmsPx, r.snapErrPhaseARmsPx, r.flowAcceptRatio,
-                     r.gpuWarpMs, r.gpuInpaintMs, r.gpuFlowMs, r.blackBorderPct);
+                     r.snapErrSignedPx, r.snapErrRmsPx, r.snapErrPhaseARmsPx, r.snapErrPhaseCRmsPx, r.snapErrPhaseDRmsPx, r.flowAcceptRatio,
+                     r.gpuWarpMs, r.gpuInpaintMs, r.gpuFlowMs, r.gpuDenseFlowMs, r.depthInferMs, r.blackBorderPct);
             csv << line;
         }
     }
@@ -427,6 +481,7 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
             const auto& r = results[i];
             js << "    {\n"
                << "      \"preset\": \"" << JsonEscape(r.presetName) << "\",\n"
+               << "      \"motionMode\": \"" << JsonEscape(r.motionMode) << "\",\n"
                << "      \"presentMode\": \"" << JsonEscape(r.presentMode) << "\",\n"
                << "      \"lateLatching\": " << (r.lateLatching ? "true" : "false") << ",\n"
                << "      \"timestampSource\": \"" << JsonEscape(r.timestampSource) << "\",\n"
@@ -446,10 +501,14 @@ std::vector<SweepRowResult> LiveBenchmark::RunSweep(
                << "      \"snapErrSignedPx\": " << r.snapErrSignedPx << ",\n"
                << "      \"snapErrRmsPx\": " << r.snapErrRmsPx << ",\n"
                << "      \"snapErrPhaseARmsPx\": " << r.snapErrPhaseARmsPx << ",\n"
+               << "      \"snapErrPhaseCRmsPx\": " << r.snapErrPhaseCRmsPx << ",\n"
+               << "      \"snapErrPhaseDRmsPx\": " << r.snapErrPhaseDRmsPx << ",\n"
                << "      \"flowAcceptRatio\": " << r.flowAcceptRatio << ",\n"
                << "      \"gpuWarpMs\": " << r.gpuWarpMs << ",\n"
                << "      \"gpuInpaintMs\": " << r.gpuInpaintMs << ",\n"
                << "      \"gpuFlowMs\": " << r.gpuFlowMs << ",\n"
+               << "      \"gpuDenseFlowMs\": " << r.gpuDenseFlowMs << ",\n"
+               << "      \"depthInferMs\": " << r.depthInferMs << ",\n"
                << "      \"blackBorderPct\": " << r.blackBorderPct << "\n"
                << "    }" << ((i + 1 < results.size()) ? "," : "") << "\n";
         }

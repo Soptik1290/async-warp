@@ -9,6 +9,7 @@ namespace asyncwarp {
 
 struct GpuPassTimings {
     float opticalFlowMs = 0.0f;
+    float denseFlowMs = 0.0f;
     float hudMaskMs = 0.0f;
     float historyCacheMs = 0.0f;
     float inpaintPullPushMs = 0.0f;
@@ -20,11 +21,12 @@ class GpuProfiler {
 public:
     enum class Pass : uint32_t {
         OpticalFlow = 0,
-        HudMask = 1,
-        HistoryCache = 2,
-        InpaintPullPush = 3,
-        Reproject = 4,
-        Count = 5
+        DenseResidualFlow = 1,
+        HudMask = 2,
+        HistoryCache = 3,
+        InpaintPullPush = 4,
+        Reproject = 5,
+        Count = 6
     };
 
     bool Initialize(ID3D11Device* device);
@@ -41,7 +43,7 @@ public:
     const GpuPassTimings& LatestTimings() const noexcept { return m_latest; }
 
 private:
-    static constexpr uint32_t kRingSize = 4;
+    static constexpr uint32_t kRingSize = 8;
     static constexpr uint32_t kPassCount = static_cast<uint32_t>(Pass::Count);
 
     struct FrameQueries {

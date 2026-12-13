@@ -21,6 +21,7 @@ void ApplyQuickPreset(int presetIdx, AsyncWarpConfig& cfg) {
         cfg.historyCacheEnabled = true;
         cfg.edgeFillMode = EdgeFillMode::PullPushInpaint;
         cfg.strafeCompEnabled = false;
+        cfg.motionMode = MotionReprojectionMode::Pure3DoF;
         cfg.autoCalibrateSensitivity = true;
         cfg.autoCalibrateLatency = true;
     } else if (presetIdx == 1) {
@@ -35,10 +36,11 @@ void ApplyQuickPreset(int presetIdx, AsyncWarpConfig& cfg) {
         cfg.historyCacheEnabled = false;
         cfg.edgeFillMode = EdgeFillMode::ClampedEdge;
         cfg.strafeCompEnabled = false;
+        cfg.motionMode = MotionReprojectionMode::Pure3DoF;
         cfg.autoCalibrateSensitivity = true;
         cfg.autoCalibrateLatency = true;
     } else if (presetIdx == 2) {
-        // Singleplayer Smooth (HUD + Inpaint + Strafe Comp)
+        // Singleplayer Smooth (HUD + Inpaint + Dense Flow)
         cfg.presentMode = PresentMode::VSyncMonitorRefresh;
         cfg.lateLatchingEnabled = false;
         cfg.timestampSource = TimestampSource::WgcSystemRelativeTime;
@@ -49,6 +51,7 @@ void ApplyQuickPreset(int presetIdx, AsyncWarpConfig& cfg) {
         cfg.edgeFillMode = EdgeFillMode::PullPushInpaint;
         cfg.strafeCompEnabled = true;
         cfg.strafeCompStrength = 0.35f;
+        cfg.motionMode = MotionReprojectionMode::DenseResidualFlow;
         cfg.autoCalibrateSensitivity = true;
         cfg.autoCalibrateLatency = true;
     }
@@ -198,7 +201,7 @@ void ControlPanel::Render(
 
         if (!isBenchmarkRunning) {
             ImGui::BeginDisabled(!isAttached || outActions.selectedTargetHwnd == nullptr);
-            if (ImGui::Button("Run Auto-Benchmark (10-Config Sweep)", ImVec2(-1.0f, 24.0f))) {
+            if (ImGui::Button("Run Auto-Benchmark (Phase 7 3-Mode Sweep)", ImVec2(-1.0f, 24.0f))) {
                 outActions.requestRunBenchmark = true;
             }
             ImGui::EndDisabled();
@@ -227,6 +230,18 @@ void ControlPanel::Render(
 
     // 3. Core Settings
     if (ImGui::CollapsingHeader("Core Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+        int motionInt = static_cast<int>(cfg.motionMode);
+        const char* motionModes[] = {
+            "3DoF Pure Rotation (Fastest + WASD History Guard)",
+            "3DoF + Dense Residual Flow (WASD Parallax)",
+            "6DoF Async 2.5D AI Depth (Depth Anything V2)"
+        };
+        if (ImGui::Combo("Motion Reprojection", &motionInt, motionModes, IM_ARRAYSIZE(motionModes))) {
+            cfg.motionMode = static_cast<MotionReprojectionMode>(motionInt);
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Choose 3DoF rotation warp, HLSL Dense Residual Flow parallax, or 6DoF Async AI Depth warp.");
+
         if (ImGui::SliderFloat("Horizontal FOV (deg)", &cfg.horizontalFovDeg, 50.0f, 125.0f, "%.1f")) {
             outActions.configChanged = true;
         }
@@ -314,6 +329,22 @@ void ControlPanel::Render(
                     telemetry.calibration.rejectedOutliers,
                     telemetry.calibration.highParallaxStrafe ? " [STRAFE]" : "");
         ImGui::Columns(1);
+        const char* wasdLabel = telemetry.moveState.wasdActive ? "ACTIVE" : "Idle";
+        if (telemetry.depthReady) {
+            ImGui::Text("Depth Infer: %.2f ms (Flow %.2f ms) | WASD: %s (X:%+d Z:%+d)",
+                        telemetry.depthInferenceMs,
+                        telemetry.gpuTimings.denseFlowMs,
+                        wasdLabel,
+                        telemetry.moveState.moveAxisX,
+                        telemetry.moveState.moveAxisZ);
+        } else {
+            ImGui::Text("Depth: %s (Flow %.2f ms) | WASD: %s (X:%+d Z:%+d)",
+                        telemetry.depthStatus.empty() ? "Idle" : telemetry.depthStatus.c_str(),
+                        telemetry.gpuTimings.denseFlowMs,
+                        wasdLabel,
+                        telemetry.moveState.moveAxisX,
+                        telemetry.moveState.moveAxisZ);
+        }
 
         ImGui::PlotLines("Overlay FPS", telemetry.overlayFpsHistory.data(),
                          static_cast<int>(telemetry.overlayFpsHistory.size()),
@@ -370,7 +401,9 @@ void ControlPanel::Render(
             "A/B Split Screen (Left: Raw, Right: Warped)",
             "HUD Persistence Mask Heatmap",
             "Optical Flow Vectors / Motion Grid",
-            "Background History Cache"
+            "Background History Cache",
+            "Dense Residual Flow",
+            "Depth Map Heatmap"
         };
         if (ImGui::Combo("Debug View", &dbgInt, dbgNames, IM_ARRAYSIZE(dbgNames))) {
             cfg.debugView = static_cast<DebugViewMode>(dbgInt);
@@ -436,6 +469,23 @@ void ControlPanel::Render(
                 outActions.configChanged = true;
             }
         }
+
+        if (ImGui::SliderFloat("Extrapolation Strength", &cfg.extrapolationStrength, 0.0f, 1.25f, "%.2f")) {
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Scale factor for Dense Residual Flow and 6DoF translation extrapolation between game frames.");
+        if (ImGui::SliderFloat("WASD Brake (ms)", &cfg.wasdBrakeMs, 2.0f, 50.0f, "%.1f ms")) {
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Exponential decay time constant when releasing WASD movement keys to prevent stop overshoot.");
+        if (ImGui::SliderFloat("Disocclusion Threshold", &cfg.disocclusionThreshold, 0.03f, 0.60f, "%.2f")) {
+            outActions.configChanged = true;
+        }
+        ImGui::SetItemTooltip("Inverse-depth jump threshold used by 2.5D AI Depth Warp to flag newly revealed disocclusion holes.");
+        ImGui::Text("Depth Model: %s (%.2f ms)",
+                    telemetry.depthStatus.empty() ? "Not initialized" : telemetry.depthStatus.c_str(),
+                    telemetry.depthInferenceMs);
+        ImGui::SetItemTooltip("Asynchronous DirectML Depth Anything V2 Small inference status and latency.");
 
         if (ImGui::Checkbox("Invert Y Axis", &cfg.invertY)) {
             outActions.configChanged = true;

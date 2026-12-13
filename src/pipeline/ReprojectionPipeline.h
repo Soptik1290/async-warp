@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/Config.h"
+#include "depth/DepthEstimator.h"
 #include "input/RawInputManager.h"
 #include "overlay/OverscanManager.h"
 #include "pipeline/GpuProfiler.h"
 #include "pipeline/SensitivityCalibrator.h"
 #include "pipeline/ShaderManager.h"
+#include "pipeline/TranslationEstimator.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -31,6 +33,16 @@ public:
     static constexpr uint32_t kGridCols = 12;
     static constexpr uint32_t kGridRows = 6;
     static constexpr uint32_t kFlowBlockCount = kGridCols * kGridRows; // 72
+
+    static constexpr uint32_t kDenseW = 320;
+    static constexpr uint32_t kDenseH = 180;
+    static constexpr uint32_t kDenseGridCols = 16;
+    static constexpr uint32_t kDenseGridRows = 9;
+    static constexpr uint32_t kDenseGridCount = kDenseGridCols * kDenseGridRows; // 144
+
+    static constexpr uint32_t kDepthInW = 336;
+    static constexpr uint32_t kDepthInH = 196;
+
     static constexpr uint32_t kHistoryRingSize = 6;
     static constexpr uint32_t kInpaintLevels = 5;
     static constexpr float kHistoryFovScale = 1.35f;
@@ -81,6 +93,41 @@ public:
         ID3D11DeviceContext* ctx,
         std::array<FlowBlockResult, kFlowBlockCount>& outBlocks);
 
+    // Phase 7 Mode A/B: Rotation-compensated Dense Residual Flow + 16x9 Grid (once per new game frame)
+    void DispatchDenseResidualFlow(
+        ID3D11DeviceContext* ctx,
+        float frameDeltaYawRad,
+        float frameDeltaPitchRad,
+        int64_t prevBaseQpc,
+        int64_t currBaseQpc,
+        float frameDtSec,
+        bool wasMenuPaused,
+        const AsyncWarpConfig& cfg,
+        const OverscanUVBounds& uvBounds,
+        GpuProfiler* profiler);
+
+    bool PollDenseFlowGrid(
+        ID3D11DeviceContext* ctx,
+        std::array<DenseFlowGridSample, kDenseGridCount>& outSamples,
+        int64_t& outPrevQpc,
+        int64_t& outCurrQpc,
+        float& outDtSec,
+        bool& outMenuPaused);
+
+    bool ReadbackDenseFlowGridSync(
+        ID3D11DeviceContext* ctx,
+        std::array<DenseFlowGridSample, kDenseGridCount>& outSamples);
+
+    // Phase 7 Mode B: Downscale current frame non-blocking for ONNX DepthEstimator + upload R16F depth texture
+    void DispatchDepthColorDownscale(ID3D11DeviceContext* ctx, const OverscanUVBounds& uvBounds);
+    void TrySubmitDepthFrameNonBlocking(ID3D11DeviceContext* ctx, DepthEstimator& depthEstimator);
+    bool UploadDepthMapR16F(ID3D11DeviceContext* ctx, const uint16_t* dataR16F, uint32_t w, uint32_t h);
+    bool UploadDepthMapFloatForTest(ID3D11DeviceContext* ctx, const float* dataFloat, uint32_t w, uint32_t h);
+    void ClearDepthState();
+
+    // Accumulate solved frame translation + median flow into valid 6DoF History Ring slots
+    void NotifyHistoryStepTranslation(const Translation3D& frameT, float medFlowUvX, float medFlowUvY);
+
     // Pass A: Renders reprojected output (with optional Pull-Push Inpainting) to target RTV
     void RenderReprojected(
         ID3D11DeviceContext* ctx,
@@ -94,13 +141,19 @@ public:
         int64_t nowQpc,
         const AsyncWarpConfig& cfg,
         const OverscanUVBounds& uvBounds,
-        GpuProfiler* profiler);
+        GpuProfiler* profiler,
+        Translation3D predT = {},
+        float extrapFactor = 0.0f,
+        bool wasdActive = false);
 
     // Accessors for --self-test verification
     ID3D11Texture2D* FrameCurrTexture() const noexcept { return m_frameCurr.Get(); }
     ID3D11Texture2D* HudMaskTexture() const noexcept { return m_hudMaskFinal.Get(); }
     ID3D11Texture2D* HistoryRingTexture() const noexcept { return m_historyRing.Get(); }
+    ID3D11Texture2D* DenseFlowTexture() const noexcept { return m_denseFlowFiltered.Get(); }
+    ID3D11Texture2D* DepthTexture() const noexcept { return m_depthTex.Get(); }
     bool HasValidFrame() const noexcept { return m_hasCurrFrame; }
+    bool HasValidDepth() const noexcept { return m_depthValid; }
 
 private:
     bool CreateStaticResources();
@@ -110,8 +163,21 @@ private:
     struct HistorySlotMeta {
         float cumYawFromCurr = 0.0f;
         float cumPitchFromCurr = 0.0f;
+        float cumTxFromCurr = 0.0f;
+        float cumTyFromCurr = 0.0f;
+        float cumTzFromCurr = 0.0f;
+        float cumFlowUvX = 0.0f;
+        float cumFlowUvY = 0.0f;
         int64_t captureQpc = 0;
         bool valid = false;
+    };
+
+    struct PendingDenseGridMeta {
+        int64_t prevBaseQpc = 0;
+        int64_t currBaseQpc = 0;
+        float frameDtSec = 0.033f;
+        bool wasMenuPaused = false;
+        bool active = false;
     };
 
     struct PendingFlowMeta {
@@ -176,6 +242,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_hudMaskFilledSRV;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_hudMaskFilledUAV;
 
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_hudMaskFilledPrev;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_hudMaskFilledPrevSRV;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_hudMaskFilledPrevUAV;
+
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_hudMaskFinal;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_hudMaskFinalSRV;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_hudMaskFinalUAV;
@@ -208,10 +278,49 @@ private:
 
     // Constant buffers & pipeline states
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_cbOpticalFlow;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_cbDenseFlow;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_cbHudMask;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_cbHistoryRing;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_cbInpaint;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_cbReproject;
+
+    // Mode A/B: Dense Residual Flow 3-level pyramid (320x180, 160x90, 80x45) + 16x9 Grid
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 3> m_densePrevLuma;
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, 3> m_densePrevLumaSRV;
+    std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, 3> m_densePrevLumaUAV;
+
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 3> m_denseCurrLuma;
+    std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, 3> m_denseCurrLumaSRV;
+    std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, 3> m_denseCurrLumaUAV;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_denseFlowRaw;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_denseFlowRawSRV;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_denseFlowRawUAV;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_denseFlowFiltered;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_denseFlowFilteredSRV;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_denseFlowFilteredUAV;
+
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_denseGridBuffer;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_denseGridUAV;
+    std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, 2> m_denseGridStaging;
+    std::array<PendingDenseGridMeta, 2> m_pendingDenseMeta{};
+    int m_writeDenseIdx = 0;
+    int m_readDenseIdx = 0;
+
+    // Mode B: Async AI Depth map (R16_FLOAT) & non-blocking 336x196 capture staging
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_depthCapTex;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_depthCapUAV;
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 2> m_depthCapStaging;
+    std::array<bool, 2> m_depthCapPending{ false, false };
+    int m_writeDepthCapIdx = 0;
+    int m_readDepthCapIdx = 0;
+
+    uint32_t m_depthTexW = 0;
+    uint32_t m_depthTexH = 0;
+    bool m_depthValid = false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_depthTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_depthTexSRV;
 
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_linearClampSampler;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_rasterNoCull;

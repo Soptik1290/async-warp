@@ -3,6 +3,7 @@
 #include "capture/WgcCapture.h"
 #include "core/Config.h"
 #include "core/Timer.h"
+#include "depth/DepthEstimator.h"
 #include "input/MenuDetector.h"
 #include "input/RawInputManager.h"
 #include "overlay/OverlayWindow.h"
@@ -12,6 +13,7 @@
 #include "pipeline/LatencyCalibrator.h"
 #include "pipeline/ReprojectionPipeline.h"
 #include "pipeline/SensitivityCalibrator.h"
+#include "pipeline/TranslationEstimator.h"
 
 #include <Windows.h>
 #include <array>
@@ -58,6 +60,11 @@ struct TelemetrySnapshot {
     CalibrationReport calibration{};
     LatencyReport latency{};
     MenuState menuState{};
+    MoveInputState moveState{};
+    Translation3D predTranslation{};
+    bool depthReady = false;
+    float depthInferenceMs = 0.0f;
+    std::string depthStatus;
 
     uint32_t captureWidth = 0;
     uint32_t captureHeight = 0;
@@ -77,6 +84,8 @@ struct BenchFrameStats {
     float gpuWarpAvgMs = 0.0f;
     float gpuInpaintAvgMs = 0.0f;
     float gpuFlowAvgMs = 0.0f;
+    float gpuDenseFlowAvgMs = 0.0f;
+    float depthInferAvgMs = 0.0f;
     float blackBorderPct = 0.0f;
     uint32_t sampleCount = 0;
 };
@@ -141,6 +150,8 @@ private:
     double m_benchGpuWarpSum = 0.0;
     double m_benchGpuInpaintSum = 0.0;
     double m_benchGpuFlowSum = 0.0;
+    double m_benchGpuDenseFlowSum = 0.0;
+    double m_benchDepthInferSum = 0.0;
     uint32_t m_benchCount = 0;
     int64_t m_benchLastFrameQpc = 0;
 

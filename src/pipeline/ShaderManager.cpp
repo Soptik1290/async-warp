@@ -15,6 +15,7 @@ namespace {
 constexpr const wchar_t* kShaderFiles[] = {
     L"Reproject.hlsl",
     L"OpticalFlow.hlsl",
+    L"DenseResidualFlow.hlsl",
     L"HudMask.hlsl",
     L"HistoryRing.hlsl",
     L"InpaintPullPush.hlsl"
@@ -166,6 +167,7 @@ bool ShaderManager::CheckHotReload() {
 bool ShaderManager::CompileAll(CompiledShaders& outShaders, std::string& outError) {
     auto pReproj = m_shadersDir + L"\\Reproject.hlsl";
     auto pFlow = m_shadersDir + L"\\OpticalFlow.hlsl";
+    auto pDenseFlow = m_shadersDir + L"\\DenseResidualFlow.hlsl";
     auto pHud = m_shadersDir + L"\\HudMask.hlsl";
     auto pRing = m_shadersDir + L"\\HistoryRing.hlsl";
     auto pInpaint = m_shadersDir + L"\\InpaintPullPush.hlsl";
@@ -247,6 +249,22 @@ bool ShaderManager::CompileAll(CompiledShaders& outShaders, std::string& outErro
         outError = "CreateComputeShader(CSPushUp) failed";
         return false;
     }
+
+    // 9. DenseResidualFlow shaders
+    auto compileCS = [&](const char* entry, Microsoft::WRL::ComPtr<ID3D11ComputeShader>& dst) -> bool {
+        if (!CompileShaderBlob(pDenseFlow, entry, "cs_5_0", blob, outError)) return false;
+        if (FAILED(m_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &dst))) {
+            outError = std::string("CreateComputeShader(") + entry + ") failed";
+            return false;
+        }
+        return true;
+    };
+    if (!compileCS("CSWarpPrevRotation", outShaders.csWarpPrevRotation)) return false;
+    if (!compileCS("CSDownsampleLuma2x", outShaders.csDownsampleLuma2x)) return false;
+    if (!compileCS("CSDenseFlowMatch", outShaders.csDenseFlowMatch)) return false;
+    if (!compileCS("CSFilterDenseFlow", outShaders.csFilterDenseFlow)) return false;
+    if (!compileCS("CSSampleFlowGrid", outShaders.csSampleFlowGrid)) return false;
+    if (!compileCS("CSDownscaleColorForDepth", outShaders.csDownscaleColorForDepth)) return false;
 
     return true;
 }

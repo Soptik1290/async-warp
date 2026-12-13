@@ -38,8 +38,20 @@ cbuffer ReprojectCB : register(b0)
     int    pullPushPass;      // 0=Direct output, 1=Output float4(warped, validMask) for Pull-Push
     float  pad1;
 
+    int    motionMode;        // 0=Pure3DoF, 1=DenseResidualFlow, 2=Async25DDepth
+    float  extrapFactor;      // normalized frame extrapolation [0..1.25]
+    float  disocclusionThresh;// depth jump threshold for hole detection
+    int    depthValid;        // 1 when AI/synthetic depth texture is populated
+
+    float3 predT;             // extrapolated camera translation (tx, ty, tz) in NDC-normalized units
+    float  padP7;
+
     // Each slot: x = deltaYawFromCurrToSlot, y = deltaPitchFromCurrToSlot, z = sliceIndex, w = validFlag (>0.5)
     float4 historySlots[6];
+    // Each slot: x = cumTx, y = cumTy, z = cumTz, w = cumFlowUvX
+    float4 historyTrans[6];
+    // Each slot: x = cumFlowUvY
+    float4 historyExtra[6];
 };
 
 struct BlockFlow
@@ -49,13 +61,15 @@ struct BlockFlow
     float  blockVar;
 };
 
-Texture2D<float4>           gFrameCurr   : register(t0);
-Texture2D<float>            gHudMask     : register(t1);
-Texture2DArray<float4>      gHistoryRing : register(t2);
-StructuredBuffer<BlockFlow> gFlowBlocks  : register(t3);
-Texture2D<float4>           gWarpedTex   : register(t4);
-Texture2D<float4>           gInpaintTex  : register(t5);
-SamplerState                gLinearClamp : register(s0);
+Texture2D<float4>           gFrameCurr    : register(t0);
+Texture2D<float>            gHudMask      : register(t1);
+Texture2DArray<float4>      gHistoryRing  : register(t2);
+StructuredBuffer<BlockFlow> gFlowBlocks   : register(t3);
+Texture2D<float4>           gWarpedTex    : register(t4);
+Texture2D<float4>           gInpaintTex   : register(t5);
+Texture2D<float4>           gDenseFlowTex : register(t6);
+Texture2D<float>            gDepthTex     : register(t7);
+SamplerState                gLinearClamp  : register(s0);
 
 struct VSOut
 {
@@ -167,8 +181,10 @@ static void ComputeReprojectedRay(
     out float2 outSampleUV,
     out float2 outUvOld01,
     out float3 outDirNew,
-    out bool outInBounds)
+    out bool outInBounds,
+    out bool outDisoccluded)
 {
+    outDisoccluded = false;
     if (warpMode == 2) // Off
     {
         outUvOld01 = uv01;
@@ -192,16 +208,94 @@ static void ComputeReprojectedRay(
         return;
     }
 
-    // 3DoF Perspective Ray Reprojection
+    // Step 1: 3DoF Perspective Ray Reprojection
     float3 r2 = RotateDir(outDirNew, deltaYaw, deltaPitch);
-    outUvOld01 = ProjectRayToUV01(r2) + residualStrafeUV;
+    if (r2.z <= 1e-4)
+    {
+        outUvOld01 = float2(-1.0, -1.0);
+        outSampleUV = outUvOld01;
+        outInBounds = false;
+        return;
+    }
+
+    float2 uvRot01 = ProjectRayToUV01(r2);
+
+    // Step 2: Optional translation-aware Mode A (Dense Residual Flow) or Mode B (10-step 2.5D AI Depth Warp)
+    if (motionMode == 1 && extrapFactor > 0.001)
+    {
+        float2 cUv = clamp(uvRot01, 0.002, 0.998);
+        float4 flow0 = gDenseFlowTex.SampleLevel(gLinearClamp, cUv, 0);
+        float2 flowVec = flow0.xy * smoothstep(0.06, 0.32, flow0.z);
+        outUvOld01 = uvRot01 + flowVec * extrapFactor;
+    }
+    else if (motionMode == 2 && depthValid != 0 && (abs(predT.x) + abs(predT.y) + abs(predT.z) > 1e-4))
+    {
+        // Near-to-far relief intersection search: captures foreground silhouette expansion cleanly
+        // without scanline slits, and flags trailing disocclusion gaps for Pull-Push Inpainting.
+        float2 ndcRot = float2((r2.x / r2.z) / tanHalfFovX, (r2.y / r2.z) / tanHalfFovY);
+        float dBest = 0.15;
+        float bestErr = 1e9;
+        float dMinSeen = 1.0;
+        float dMaxSeen = 0.0;
+        bool foundForegroundHit = false;
+
+        [unroll]
+        for (int k = 0; k < 10; ++k)
+        {
+            float dCand = lerp(1.0, 0.04, (float)k / 9.0);
+            float2 ndcCand = ndcRot + (predT.xy - ndcRot * predT.z) * dCand;
+            float2 uvCand = float2(ndcCand.x * 0.5 + 0.5, 0.5 - ndcCand.y * 0.5);
+            float dSample = clamp(gDepthTex.SampleLevel(gLinearClamp, clamp(uvCand, 0.002, 0.998), 0), 0.02, 1.0);
+            dMinSeen = min(dMinSeen, dSample);
+            dMaxSeen = max(dMaxSeen, dSample);
+            float err = abs(dSample - dCand);
+            if (!foundForegroundHit && (dSample >= dCand - 0.07 || err < max(disocclusionThresh * 0.85, 0.11)))
+            {
+                dBest = dSample;
+                bestErr = err;
+                foundForegroundHit = true;
+            }
+            else if (!foundForegroundHit && err < bestErr)
+            {
+                bestErr = err;
+                dBest = dSample;
+            }
+        }
+
+        // Fixed-point refinement around nearest consistent depth surface
+        [unroll]
+        for (int r = 0; r < 3; ++r)
+        {
+            float2 ndcRef = ndcRot + (predT.xy - ndcRot * predT.z) * dBest;
+            float2 uvRef = float2(ndcRef.x * 0.5 + 0.5, 0.5 - ndcRef.y * 0.5);
+            float dSample = clamp(gDepthTex.SampleLevel(gLinearClamp, clamp(uvRef, 0.002, 0.998), 0), 0.02, 1.0);
+            bestErr = abs(dSample - dBest);
+            dBest = lerp(dBest, dSample, 0.65);
+        }
+
+        float2 ndcEst = ndcRot + (predT.xy - ndcRot * predT.z) * dBest;
+        float2 uvEst = float2(ndcEst.x * 0.5 + 0.5, 0.5 - ndcEst.y * 0.5);
+        float2 finalDispPx = abs(uvEst - uv01) * screenSize;
+
+        if (!foundForegroundHit && bestErr > disocclusionThresh &&
+            (dMaxSeen - dMinSeen) > disocclusionThresh && (finalDispPx.x + finalDispPx.y) > 2.0)
+        {
+            outDisoccluded = true;
+        }
+        outUvOld01 = uvEst;
+    }
+    else
+    {
+        outUvOld01 = uvRot01 + residualStrafeUV;
+    }
+
     outSampleUV = lerp(uvMin, uvMax, outUvOld01);
-    outInBounds = (r2.z > 1e-4) && all(outSampleUV >= 0.0005) && all(outSampleUV <= 0.9995);
+    outInBounds = all(outSampleUV >= 0.0005) && all(outSampleUV <= 0.9995);
 }
 
 static float SampleDilatedHudMask(float2 uv01)
 {
-    float2 off = 3.5 / max(screenSize, float2(1.0, 1.0));
+    float2 off = 3.25 / max(screenSize, float2(1.0, 1.0));
     float m = gHudMask.SampleLevel(gLinearClamp, uv01, 0);
     m = max(m, gHudMask.SampleLevel(gLinearClamp, clamp(uv01 + float2(-off.x, 0.0), 0.0, 1.0), 0));
     m = max(m, gHudMask.SampleLevel(gLinearClamp, clamp(uv01 + float2( off.x, 0.0), 0.0, 1.0), 0));
@@ -255,7 +349,23 @@ static bool TrySampleHistoryRing(float3 dirNew, out float3 outRgb)
     if (historyEnabled == 0 || historySlotCount <= 0)
         return false;
 
-    // Slots are ordered newest (0 = t-1) to oldest (5 = t-6)
+    float2 flowAtRot = float2(0.0, 0.0);
+    float depthAtRot = 0.5;
+    if (motionMode == 1 && extrapFactor > 0.001)
+    {
+        float3 rBase = RotateDir(dirNew, deltaYaw, deltaPitch);
+        float2 uBase = clamp(ProjectRayToUV01(rBase), 0.002, 0.998);
+        float4 f = gDenseFlowTex.SampleLevel(gLinearClamp, uBase, 0);
+        if (f.z > 0.18) flowAtRot = f.xy;
+    }
+    else if (motionMode == 2 && depthValid != 0)
+    {
+        float3 rBase = RotateDir(dirNew, deltaYaw, deltaPitch);
+        float2 uBase = clamp(ProjectRayToUV01(rBase), 0.002, 0.998);
+        depthAtRot = clamp(gDepthTex.SampleLevel(gLinearClamp, uBase, 0), 0.02, 1.0);
+    }
+
+    // Slots are ordered newest (0 = t-1) to oldest (5 = t-6) with 6DoF rotation + translation/flow
     [loop]
     for (int i = 0; i < historySlotCount; ++i)
     {
@@ -263,9 +373,26 @@ static bool TrySampleHistoryRing(float3 dirNew, out float3 outRgb)
         if (slot.w < 0.5)
             continue;
 
-        // Rotate current ray through FrameCurr space into slot i's camera orientation
         float3 raySlot = RotateDir(dirNew, deltaYaw + slot.x, deltaPitch + slot.y);
+        if (raySlot.z <= 1e-4)
+            continue;
+
         float2 slotUV = ProjectRayToUV01(raySlot);
+        if (motionMode == 2 && depthValid != 0)
+        {
+            float3 ndcSlot = float3((raySlot.x / raySlot.z) / tanHalfFovX,
+                                    (raySlot.y / raySlot.z) / tanHalfFovY,
+                                    1.0);
+            float3 tTot = predT + historyTrans[i].xyz;
+            float2 shiftedNdc = ndcSlot.xy + (tTot.xy - ndcSlot.xy * tTot.z) * depthAtRot;
+            slotUV = float2(shiftedNdc.x * 0.5 + 0.5, 0.5 - shiftedNdc.y * 0.5);
+        }
+        else if (motionMode == 1)
+        {
+            float2 slotFlow = float2(historyTrans[i].w, historyExtra[i].x);
+            slotUV = slotUV + flowAtRot * extrapFactor + slotFlow;
+        }
+
         if (all(slotUV >= 0.002) && all(slotUV <= 0.998))
         {
             float4 s = gHistoryRing.SampleLevel(gLinearClamp, float3(slotUV, slot.z), 0);
@@ -286,7 +413,8 @@ static float4 SampleSceneWarpedWithValidity(float2 uv01, float2 pixelPos)
     float2 uvOld01;
     float3 dirNew;
     bool inBounds;
-    ComputeReprojectedRay(uv01, sampleUV, uvOld01, dirNew, inBounds);
+    bool disoccluded;
+    ComputeReprojectedRay(uv01, sampleUV, uvOld01, dirNew, inBounds, disoccluded);
 
     bool hudGhostHole = false;
     if (inBounds && hudMaskEnabled != 0 && warpMode != 2)
@@ -303,16 +431,20 @@ static float4 SampleSceneWarpedWithValidity(float2 uv01, float2 pixelPos)
         }
     }
 
-    if (inBounds && !hudGhostHole)
+    if (inBounds && !hudGhostHole && !disoccluded)
     {
         return float4(SampleFrameSharp(sampleUV), 1.0);
     }
 
-    // Try Reflex 2-style 6-frame sharp History Ring first (for both OOB and HUD-ghost holes)
-    float3 ringRgb;
-    if (TrySampleHistoryRing(dirNew, ringRgb))
+    // Try 6DoF History Ring for screen OOB and static HUD-ghost cutouts.
+    // Skip History Ring on foreground disocclusion shadows so previously-occluding pillars never stamp onto newly revealed walls!
+    if (!disoccluded)
     {
-        return float4(ringRgb, 1.0);
+        float3 ringRgb;
+        if (TrySampleHistoryRing(dirNew, ringRgb))
+        {
+            return float4(ringRgb, 1.0);
+        }
     }
 
     // Pull-Push Inpainting mode leaves uncovered regions as alpha=0 holes for GPU inpainting
@@ -453,7 +585,7 @@ static float3 FinalizeComposite(float2 uv01, float2 pixelPos, float3 warpedColor
     if (hudMaskEnabled != 0)
     {
         float maskVal = gHudMask.SampleLevel(gLinearClamp, uv01, 0);
-        float hudAlpha = smoothstep(hudThreshold - 0.10, hudThreshold + 0.10, maskVal);
+        float hudAlpha = smoothstep(hudThreshold - 0.12, hudThreshold + 0.08, maskVal);
         warpedColor = lerp(warpedColor, rawColor, hudAlpha);
     }
 
@@ -487,6 +619,25 @@ float4 PSReproject(VSOut input) : SV_Target
 
     if (debugView == 3)
         return float4(RenderOpticalFlowDebug(uv01, rawColor), 1.0);
+
+    if (debugView == 5)
+    {
+        float4 df = gDenseFlowTex.SampleLevel(gLinearClamp, uv01, 0);
+        float mag = saturate(length(df.xy) * 28.0);
+        float ang = atan2(df.y, df.x);
+        float3 dirCol = float3(
+            0.5 + 0.5 * cos(ang),
+            0.5 + 0.5 * cos(ang - 2.094395),
+            0.5 + 0.5 * cos(ang + 2.094395)
+        );
+        return float4(lerp(rawColor * 0.45, dirCol, mag * saturate(df.z * 1.5)), 1.0);
+    }
+
+    if (debugView == 6)
+    {
+        float dVal = gDepthTex.SampleLevel(gLinearClamp, uv01, 0);
+        return float4(lerp(rawColor * 0.25, TurboHeatmap(dVal), (depthValid != 0) ? 0.85 : 0.15), 1.0);
+    }
 
     float4 warpedWithAlpha = SampleSceneWarpedWithValidity(uv01, input.pos.xy);
     if (pullPushPass != 0)

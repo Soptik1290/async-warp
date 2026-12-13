@@ -75,10 +75,14 @@ void ParseFloat(const std::string& json, const char* key, float& target, float l
 std::string ConfigStore::SerializeJson(const AsyncWarpConfig& cfg) {
     std::ostringstream os;
     os << "{\n";
+    os << "  \"motionMode\": " << static_cast<int>(cfg.motionMode) << ",\n";
     os << "  \"warpMode\": " << static_cast<int>(cfg.warpMode) << ",\n";
     os << "  \"horizontalFovDeg\": " << cfg.horizontalFovDeg << ",\n";
     os << "  \"maxWarpDeg\": " << cfg.maxWarpDeg << ",\n";
     os << "  \"samplingMode\": " << static_cast<int>(cfg.samplingMode) << ",\n";
+    os << "  \"extrapolationStrength\": " << cfg.extrapolationStrength << ",\n";
+    os << "  \"wasdBrakeMs\": " << cfg.wasdBrakeMs << ",\n";
+    os << "  \"disocclusionThreshold\": " << cfg.disocclusionThreshold << ",\n";
     os << "  \"autoCalibrateSensitivity\": " << (cfg.autoCalibrateSensitivity ? "true" : "false") << ",\n";
     os << "  \"freezeCalibration\": " << (cfg.freezeCalibration ? "true" : "false") << ",\n";
     os << "  \"degreesPerCount\": " << cfg.degreesPerCount << ",\n";
@@ -121,6 +125,10 @@ bool ConfigStore::DeserializeJson(const std::string& json, AsyncWarpConfig& outC
     }
     AsyncWarpConfig c = outCfg;
 
+    int motionModeInt = static_cast<int>(c.motionMode);
+    ParseInt(json, "motionMode", motionModeInt, 0, 2);
+    c.motionMode = static_cast<MotionReprojectionMode>(motionModeInt);
+
     int warpModeInt = static_cast<int>(c.warpMode);
     ParseInt(json, "warpMode", warpModeInt, 0, 2);
     c.warpMode = static_cast<WarpMode>(warpModeInt);
@@ -130,6 +138,9 @@ bool ConfigStore::DeserializeJson(const std::string& json, AsyncWarpConfig& outC
     int samplingInt = static_cast<int>(c.samplingMode);
     ParseInt(json, "samplingMode", samplingInt, 0, 1);
     c.samplingMode = static_cast<SamplingMode>(samplingInt);
+    ParseFloat(json, "extrapolationStrength", c.extrapolationStrength, 0.0f, 1.25f);
+    ParseFloat(json, "wasdBrakeMs", c.wasdBrakeMs, 2.0f, 50.0f);
+    ParseFloat(json, "disocclusionThreshold", c.disocclusionThreshold, 0.03f, 0.60f);
 
     ParseBool(json, "autoCalibrateSensitivity", c.autoCalibrateSensitivity);
     ParseBool(json, "freezeCalibration", c.freezeCalibration);
@@ -171,7 +182,7 @@ bool ConfigStore::DeserializeJson(const std::string& json, AsyncWarpConfig& outC
     ParseBool(json, "forceFullMonitorOverlay", c.forceFullMonitorOverlay);
 
     int debugViewInt = static_cast<int>(c.debugView);
-    ParseInt(json, "debugView", debugViewInt, 0, 4);
+    ParseInt(json, "debugView", debugViewInt, 0, 6);
     c.debugView = static_cast<DebugViewMode>(debugViewInt);
     ParseFloat(json, "abSplitPosition", c.abSplitPosition, 0.05f, 0.95f);
 

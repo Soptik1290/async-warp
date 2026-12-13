@@ -15,6 +15,13 @@ struct CompiledShaders {
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csDownscaleLuma;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csSparseBlockMatch;
 
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csWarpPrevRotation;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csDownsampleLuma2x;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csDenseFlowMatch;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csFilterDenseFlow;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csSampleFlowGrid;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csDownscaleColorForDepth;
+
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csUpdateHudMask;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csHudFillH;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csHudFillV;

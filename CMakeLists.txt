@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(ASYNCWARP_ENABLE_DEPTH_AI "Enable Async 2.5D AI Depth Warp (ONNX Runtime + DirectML)" ON)
+
 if(NOT WIN32)
     message(FATAL_ERROR "AsyncWarp targets Windows 10 (2004+) / Windows 11 only.")
 endif()
@@ -19,6 +21,18 @@ FetchContent_Declare(
     GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(imgui)
+
+if(ASYNCWARP_ENABLE_DEPTH_AI)
+    set(ORT_VERSION "1.20.1")
+    FetchContent_Declare(
+        onnxruntime_directml
+        URL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/${ORT_VERSION}/microsoft.ml.onnxruntime.directml.${ORT_VERSION}.nupkg"
+        DOWNLOAD_NAME "onnxruntime-directml-${ORT_VERSION}.zip"
+    )
+    FetchContent_MakeAvailable(onnxruntime_directml)
+    set(ORT_INCLUDE_DIR "${onnxruntime_directml_SOURCE_DIR}/build/native/include")
+    set(ORT_LIB_DIR "${onnxruntime_directml_SOURCE_DIR}/runtimes/win-x64/native")
+endif()
 
 add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -49,6 +63,7 @@ function(asyncwarp_apply_common_options target_name)
         _WIN32_WINNT=0x0A00
         WINVER=0x0A00
         ASYNCWARP_SOURCE_SHADERS_DIR=L"${CMAKE_SOURCE_DIR}/shaders"
+        ASYNCWARP_MODELS_DIR=L"${CMAKE_SOURCE_DIR}/models"
     )
     if(MSVC)
         target_compile_options(${target_name} PRIVATE
@@ -81,8 +96,10 @@ add_executable(AsyncWarp WIN32
     src/pipeline/GpuProfiler.cpp
     src/pipeline/SensitivityCalibrator.cpp
     src/pipeline/LatencyCalibrator.cpp
+    src/pipeline/TranslationEstimator.cpp
     src/pipeline/ReprojectionPipeline.cpp
     src/pipeline/ReprojectionEngine.cpp
+    src/depth/DepthEstimator.cpp
     src/ui/ControlPanel.cpp
     src/bench/LiveBenchmark.cpp
 )
@@ -90,6 +107,29 @@ add_executable(AsyncWarp WIN32
 target_include_directories(AsyncWarp PRIVATE
     ${CMAKE_SOURCE_DIR}/src
 )
+
+if(ASYNCWARP_ENABLE_DEPTH_AI)
+    target_compile_definitions(AsyncWarp PRIVATE ASYNCWARP_ENABLE_DEPTH_AI=1)
+    target_include_directories(AsyncWarp PRIVATE "${ORT_INCLUDE_DIR}")
+    target_link_libraries(AsyncWarp PRIVATE "${ORT_LIB_DIR}/onnxruntime.lib")
+
+    add_custom_command(TARGET AsyncWarp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${ORT_LIB_DIR}/onnxruntime.dll"
+            "$<TARGET_FILE_DIR:AsyncWarp>/onnxruntime.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "C:/Windows/System32/DirectML.dll"
+            "$<TARGET_FILE_DIR:AsyncWarp>/DirectML.dll"
+        COMMENT "Copying ONNX Runtime DirectML runtime DLLs"
+    )
+    if(EXISTS "${ORT_LIB_DIR}/onnxruntime_providers_shared.dll")
+        add_custom_command(TARGET AsyncWarp POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ORT_LIB_DIR}/onnxruntime_providers_shared.dll"
+                "$<TARGET_FILE_DIR:AsyncWarp>/onnxruntime_providers_shared.dll"
+        )
+    endif()
+endif()
 
 target_link_libraries(AsyncWarp PRIVATE
     imgui

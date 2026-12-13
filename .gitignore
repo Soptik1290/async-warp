@@ -23,3 +23,5 @@ CMakeUserPresets.json
 asyncwarp_config.json
 imgui.ini
 bench_results/
+models/
+ort_depth_profile*.json
